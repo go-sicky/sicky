@@ -38,6 +38,61 @@ func TestValidateProjectName(t *testing.T) {
 	}
 }
 
+// TestValidateNewContextRejectsUnrepresentableName: "2fa" is a legal docker
+// tag, file name and module segment, so it passed validateProjectName, but
+// exportName turns it into "2Fa", which cannot appear in generated Go
+// (`func New2FaFiber`). The scaffold then failed inside go/format after
+// main.go, config.go, README.md and LICENSE were already written.
+func TestValidateNewContextRejectsUnrepresentableName(t *testing.T) {
+	for _, name := range []string{"2fa", "9-lives", "0day"} {
+		nc := &newContext{
+			Name:   name,
+			Module: "github.com/example/" + name,
+			Type:   "standard",
+		}
+		if err := validateNewContext(nc); err == nil {
+			t.Errorf("validateNewContext(%q) = nil, want an error: exportName(%q) = %q is not a Go identifier",
+				name, name, exportName(name))
+		}
+	}
+
+	// Names whose derived identifier is valid must keep working.
+	for _, name := range []string{"app", "my-app", "app.v2", "a_b"} {
+		nc := &newContext{
+			Name:   name,
+			Module: "github.com/example/" + name,
+			Type:   "standard",
+		}
+		if err := validateNewContext(nc); err != nil {
+			t.Errorf("validateNewContext(%q) = %v, want nil", name, err)
+		}
+	}
+}
+
+// TestScaffoldProjectCleansUpFailedRun pins the rollback: a failure while
+// rendering (here an exported identifier go/format rejects) must not leave
+// the partially written tree that made the next non-forced run refuse.
+func TestScaffoldProjectCleansUpFailedRun(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "app")
+
+	nc := &newContext{
+		Name:         "app",
+		Module:       "github.com/myorg/app",
+		Type:         "standard",
+		WithFiber:    true,
+		ExportedName: "2Bad", // invalid identifier: format.Source must fail
+	}
+
+	if err := scaffoldProject(dir, nc, false); err == nil {
+		t.Fatal("scaffoldProject succeeded with an invalid exported identifier")
+	}
+
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("failed scaffold left %s behind (stat err = %v)", dir, statErr)
+	}
+}
+
 func TestValidateSchematicName(t *testing.T) {
 	for _, name := range []string{"user", "userHandler", "user-handler", "handler2", "v1_2"} {
 		if err := validateSchematicName(name); err != nil {

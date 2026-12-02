@@ -299,7 +299,7 @@ func Init(opts *Options, switches ...*FlagSwitch) error {
 	// sicky.Config inside its own tree is only known once it hands the
 	// target to ConfigUnmarshal, which binds the rest. See
 	// configPrefixes.
-	bindSensitiveEnv(configIns)
+	bindSensitiveEnv(configIns, options.EnvPrefix)
 	warnIgnoredEnv(configIns, strings.ToUpper(options.EnvPrefix), nil)
 
 	// MustInfra
@@ -1390,6 +1390,12 @@ shutdown:
 			runErr = errors.Join(runErr, fmt.Errorf("client %s disconnect: %w", clt.String(), derr))
 		}
 	}
+
+	// Drop the registry too. client.Set is first-wins, so a stopped client
+	// left registered pins Default() for the life of the process: a second
+	// Run would build a fresh client, fail to promote it, and then
+	// disconnect the already-closed one on its way out.
+	client.Clear()
 
 	// Registries
 	if rerr := registry.Stop(); rerr != nil {

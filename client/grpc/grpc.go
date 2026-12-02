@@ -35,6 +35,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -61,6 +62,12 @@ const (
 	discoveryRetryInterval  = 5 * time.Second
 	discoveryResyncInterval = 30 * time.Second
 )
+
+// ErrClientDisconnected reports a lifecycle call on a client whose
+// connection is already closed. A gRPC ClientConn is single-use: Connect
+// used to flip a field nothing reads and report success for a client that
+// could never carry another RPC.
+var ErrClientDisconnected = errors.New("grpc client: disconnected")
 
 // GRPCClient : Client definition.
 type GRPCClient struct {
@@ -382,7 +389,17 @@ func clientTLSConfig(cfg *Config) (*tls.Config, error) {
 }
 
 // Connect connects to the backend.
+//
+// The underlying grpc.ClientConn is built once in New and cannot be
+// revived after Disconnect, so a Connect after that point reports it
+// instead of flipping a flag nothing reads.
 func (clt *GRPCClient) Connect() error {
+	select {
+	case <-clt.done:
+		return ErrClientDisconnected
+	default:
+	}
+
 	clt.mu.Lock()
 	clt.connected = true
 	clt.mu.Unlock()
@@ -391,20 +408,26 @@ func (clt *GRPCClient) Connect() error {
 }
 
 // Disconnect disconnects from the backend.
+//
+// Idempotent: grpc.ClientConn.Close returns ErrClientConnClosing on a
+// second call, which used to make a second shutdown pass report a failure
+// for a client that was already down.
 func (clt *GRPCClient) Disconnect() error {
 	clt.mu.Lock()
 	clt.connected = false
 	clt.mu.Unlock()
 
-	clt.closeOnce.Do(func() { close(clt.done) })
+	var err error
 
-	if clt.conn == nil {
-		// Never connected (TLS rejected at construction): nothing to
-		// close, and dereferencing would panic.
-		return nil
-	}
+	clt.closeOnce.Do(func() {
+		close(clt.done)
 
-	return clt.conn.Close()
+		if clt.conn != nil {
+			err = clt.conn.Close()
+		}
+	})
+
+	return err
 }
 
 // Call implements client.Client and always fails: the signature carries no

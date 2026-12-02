@@ -431,3 +431,74 @@ func TestAuthorizeAcceptsListedHost(t *testing.T) {
 		t.Fatalf("unlisted host = %d, want 403", code)
 	}
 }
+
+// deadlineWriter records SetWriteDeadline so a test can prove the SSE
+// handler clears the server-wide WriteTimeout.
+type deadlineWriter struct {
+	http.ResponseWriter
+	set chan time.Time
+}
+
+func (w *deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *deadlineWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	select {
+	case w.set <- t:
+	default:
+	}
+
+	return nil
+}
+
+// TestSSEStreamClearsWriteTimeout: http.Server.WriteTimeout is armed once,
+// after the response headers. An SSE stream is one long-lived response, so
+// leaving the 30s deadline in place tears down every stream mid-session
+// while POST /mcp/message keeps answering 202.
+func TestSSEStreamClearsWriteTimeout(t *testing.T) {
+	tr := NewHTTPTransport("127.0.0.1:0")
+
+	rec := httptest.NewRecorder()
+	w := &deadlineWriter{ResponseWriter: rec, set: make(chan time.Time, 1)}
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/mcp", http.NoBody)
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		tr.handleSSE(w, req.WithContext(ctx))
+	}()
+
+	// The handler announces the endpoint, then blocks on the session
+	// channel until the request context ends.
+	var deadline time.Time
+
+	select {
+	case deadline = <-w.set:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleSSE never set a write deadline")
+	}
+
+	if !deadline.IsZero() {
+		t.Fatalf("SSE write deadline = %v, want zero (disabled)", deadline)
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleSSE did not return after cancellation")
+	}
+
+	if !strings.Contains(rec.Body.String(), "event: endpoint") {
+		t.Fatalf("stream preamble missing: %q", rec.Body.String())
+	}
+}

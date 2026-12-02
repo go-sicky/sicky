@@ -2,6 +2,7 @@ package http
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -239,5 +240,57 @@ func TestRouterHandlerErrorIsAnswered(t *testing.T) {
 	srv.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/missing", http.NoBody))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("missing route: status = %d, want 404", w.Code)
+	}
+}
+
+// TestAccessLoggerNextSkips pins the shared Next convention: a true
+// predicate means "skip this middleware", matching server/fiber. The http
+// stack used to treat true as "run", so the same filter logged only /health
+// on one stack and skipped it on the other.
+func TestAccessLoggerNextSkips(t *testing.T) {
+	var logs bytes.Buffer
+
+	l := captureLogger(&logs)
+	mw := NewAccessLoggerMiddleware(AccessLoggerMiddlewareConfig{
+		AccessLoggerConfig: DefaultAccessLogger,
+		Logger:             l,
+		Next:               func(context.Context) bool { return true },
+	})
+
+	h := mw(func(w http.ResponseWriter, r bunrouter.Request) error {
+		w.WriteHeader(http.StatusNoContent)
+
+		return nil
+	})
+
+	w := httptest.NewRecorder()
+	if err := h(w, bunrouter.NewRequest(httptest.NewRequest(http.MethodGet, "/health", http.NoBody))); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+
+	if logs.Len() != 0 {
+		t.Fatalf("Next(true) must skip the access log, got %s", logs.String())
+	}
+
+	// And a false predicate still logs.
+	mw = NewAccessLoggerMiddleware(AccessLoggerMiddlewareConfig{
+		AccessLoggerConfig: DefaultAccessLogger,
+		Logger:             l,
+		Next:               func(context.Context) bool { return false },
+	})
+
+	h = mw(func(w http.ResponseWriter, r bunrouter.Request) error {
+		w.WriteHeader(http.StatusNoContent)
+
+		return nil
+	})
+
+	w = httptest.NewRecorder()
+	if err := h(w, bunrouter.NewRequest(httptest.NewRequest(http.MethodGet, "/x", http.NoBody))); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+
+	if logs.Len() == 0 {
+		t.Fatal("Next(false) must not skip the access log")
 	}
 }

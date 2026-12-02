@@ -239,7 +239,11 @@ func (brk *JetStream) Disconnect() error {
 	brk.mu.Unlock()
 	if conn != nil && !conn.IsClosed() {
 		for _, topic := range topics {
-			if err := brk.Unsubscribe(topic); err != nil {
+			// forget=false: Disconnect drops the live subscriptions but
+			// keeps the desired-state list so the next Connect replays
+			// them. The public Unsubscribe (forget=true) removes a topic
+			// for good.
+			if err := brk.unsubscribe(topic, false); err != nil {
 				unsubErr = errors.Join(unsubErr, fmt.Errorf("jetstream broker unsubscribe (topic %s): %w", topic, err))
 			}
 		}
@@ -421,6 +425,13 @@ func (brk *JetStream) Subscribe(topic string, h broker.Handler) error {
 	delete(brk.pending, topic)
 	if err == nil {
 		brk.subscriptions[topic] = sub
+
+		if h != nil {
+			// Desired state: Connect replays this list, so an explicitly
+			// subscribed topic must survive a Disconnect/Connect cycle
+			// just like one registered through Handle.
+			brk.handlers[topic] = h
+		}
 	}
 
 	brk.mu.Unlock()
@@ -455,7 +466,18 @@ func (brk *JetStream) Subscribe(topic string, h broker.Handler) error {
 }
 
 // Unsubscribe removes a subscription.
+//
+// It forgets the topic as well: the handler is dropped from the replay list
+// Connect iterates, otherwise the next reconnect would resubscribe it and
+// retain the closure (and whatever it captures) for the process lifetime.
+// Disconnect wants the opposite and calls unsubscribe(topic, false).
 func (brk *JetStream) Unsubscribe(topic string) error {
+	return brk.unsubscribe(topic, true)
+}
+
+// unsubscribe tears down the live subscription, optionally forgetting the
+// desired state as well.
+func (brk *JetStream) unsubscribe(topic string, forget bool) error {
 	// Drop the subscription under the lock, then call Unsubscribe outside it:
 	// the call reaches the NATS server, and holding the write lock across it
 	// would stall every concurrent Publish for the full RTT. The local entry
@@ -465,6 +487,11 @@ func (brk *JetStream) Unsubscribe(topic string) error {
 	sub := brk.subscriptions[topic]
 	delete(brk.subscriptions, topic)
 	delete(brk.pending, topic)
+
+	if forget {
+		delete(brk.handlers, topic)
+	}
+
 	brk.mu.Unlock()
 
 	if sub == nil {

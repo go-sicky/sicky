@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-sicky/sicky/infra"
+	"github.com/go-sicky/sicky/metrics"
 )
 
 var errTestBoom = errors.New("boom-test-failure")
@@ -669,5 +670,25 @@ func TestDefaultManagerBindsLoopback(t *testing.T) {
 
 	if isExternalListen(":8888") != true {
 		t.Fatal("a wildcard bind must still count as external")
+	}
+}
+
+// TestAliasedCollectorDoesNotPanicTheManager: metrics.Register is keyed by
+// name, so an application can alias one collector under a second name.
+// NewManager used MustRegister on the resulting slice, and prometheus
+// panics on the duplicate — a registration convenience that killed the
+// process on the next Run.
+func TestAliasedCollectorDoesNotPanicTheManager(t *testing.T) {
+	metrics.Register("alias_test_collector", metrics.ServerRequestsTotal)
+	defer metrics.Unregister("alias_test_collector")
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.Fatalf("NewManager panicked on an aliased collector: %v", rec)
+		}
+	}()
+
+	if m := NewManager(nil, "app", "v1"); m == nil {
+		t.Fatal("NewManager returned nil")
 	}
 }

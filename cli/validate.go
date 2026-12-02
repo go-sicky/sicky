@@ -169,6 +169,16 @@ func validateNewContext(nc *newContext) error {
 		return err
 	}
 
+	// The project name is a docker tag / file name, not a Go identifier:
+	// "2fa" and "9-lives" pass validateProjectName, then exportName turns
+	// them into "2Fa"/"9Lives" and every generated type declared with that
+	// identifier fails go/format *after* the first files are on disk. The
+	// derived identifier is what the templates actually render, so it is
+	// what must be validated before anything is written.
+	if err := validateIdent(exportName(nc.Name)); err != nil {
+		return fmt.Errorf("invalid project name %q: derived Go identifier is invalid: %s", nc.Name, err.Error())
+	}
+
 	if err := validateOutputRoot(nc.OutputDir); err != nil {
 		return err
 	}

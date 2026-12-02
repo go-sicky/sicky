@@ -2,6 +2,8 @@ package redis
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -205,5 +207,35 @@ func TestWatchIsIdempotent(t *testing.T) {
 	if got := accepted.Load(); got != 1 {
 		t.Fatalf("Watch() opened %d PubSub connections, want exactly 1: "+
 			"a repeated Watch must be a no-op, not a second subscriber", got)
+	}
+}
+
+// TestWatchAfterStopReportsStopped: Stop cancels the component context for
+// good, so Watch used to report success and count watch=ok while its
+// goroutine exited immediately. Discovery then ran on the purge tick (or
+// nothing, when the tick is disabled) with every signal saying it watched.
+func TestWatchAfterStopReportsStopped(t *testing.T) {
+	addr, _ := startFakeRedis(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rg := &Redis{
+		config:  (&Config{Addr: addr}).Ensure(),
+		ctx:     ctx,
+		cancel:  cancel,
+		options: (&registry.Options{}).Ensure(),
+		client: redis.NewClient(&redis.Options{
+			Addr:            addr,
+			Protocol:        2,
+			DisableIdentity: true,
+		}),
+	}
+	t.Cleanup(func() { _ = rg.client.Close() })
+
+	if err := rg.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	if err := rg.Watch(); !errors.Is(err, ErrWatchStopped) {
+		t.Fatalf("Watch after Stop = %v, want ErrWatchStopped", err)
 	}
 }

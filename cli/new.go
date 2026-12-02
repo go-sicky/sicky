@@ -513,12 +513,28 @@ type scaffoldFile struct {
 	extra    string
 }
 
-func scaffoldProject(dir string, nc *newContext, force bool) error {
+func scaffoldProject(dir string, nc *newContext, force bool) (err error) {
 	// Scaffolding overwrites by name (Makefile, go.mod, main.go, ...).
 	// Refuse to touch a populated directory unless --force says so.
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 && !force {
 		return fmt.Errorf("%s already exists and is not empty (use --force to overwrite)", dir)
 	}
+
+	// A render or format failure used to leave a half-written project behind
+	// (main.go and config.go, no handler directory), which the next run then
+	// refuses to overwrite. Remove the tree only when this call created it:
+	// an existing directory may hold files the caller owns, and --force must
+	// not turn a failed run into lost data.
+	created := false
+	if _, statErr := os.Stat(dir); statErr != nil && os.IsNotExist(statErr) {
+		created = true
+	}
+
+	defer func() {
+		if err != nil && created {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 
 	// Pin the go-metrics workaround before rendering go.mod so `go mod tidy`
 	// works in the fresh project without manual replace/exclude edits.

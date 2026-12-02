@@ -120,8 +120,6 @@ type Config struct {
 	TLSKeyPem        string              `json:"-"                  mapstructure:"tls_key_pem_deprecated" yaml:"-"`
 	BodyLimit        int                 `json:"body_limit"         mapstructure:"body_limit"             yaml:"body_limit"`
 	DisableKeepAlive bool                `json:"disable_keep_alive" mapstructure:"disable_keep_alive"     yaml:"disable_keep_alive"`
-	EnableSwagger    bool                `json:"enable_swagger"     mapstructure:"enable_swagger"         yaml:"enable_swagger"`
-	SwaggerPageTitle string              `json:"swagger_page_title" mapstructure:"swagger_page_title"     yaml:"swagger_page_title"`
 	EnableStackTrace bool                `json:"enable_stack_trace" mapstructure:"enable_stack_trace"     yaml:"enable_stack_trace"`
 	AccessLogger     *AccessLoggerConfig `json:"access_logger"      mapstructure:"access_logger"          yaml:"access_logger"`
 	CORS             *CORSConfig         `json:"cors"               mapstructure:"cors"                   yaml:"cors"`

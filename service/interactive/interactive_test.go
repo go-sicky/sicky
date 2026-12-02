@@ -139,7 +139,7 @@ func TestLoopEndsOnEOF(t *testing.T) {
 func TestInteractReturnsDoneOnEOF(t *testing.T) {
 	svc := newTestService(t, strings.NewReader(""))
 
-	if got := svc.interact(); got != interactDone {
+	if got := svc.interact(svc.done); got != interactDone {
 		t.Fatalf("empty stdin: interact() = %v, want interactDone", got)
 	}
 }
@@ -149,7 +149,7 @@ func TestInteractDispatchesFinalLineWithoutNewline(t *testing.T) {
 	svc := newTestService(t, strings.NewReader("status"))
 	svc.Handle(h)
 
-	if got := svc.interact(); got != interactDone {
+	if got := svc.interact(svc.done); got != interactDone {
 		t.Fatalf("interact() = %v, want interactDone after EOF", got)
 	}
 	if len(h.cmds) != 1 || h.cmds[0] != "status" {
@@ -166,12 +166,12 @@ func TestInteractKeepsBufferedLines(t *testing.T) {
 	svc.Handle(h)
 
 	for i := range 3 {
-		if got := svc.interact(); got != interactContinue {
+		if got := svc.interact(svc.done); got != interactContinue {
 			t.Fatalf("turn %d: interact() = %v, want interactContinue", i, got)
 		}
 	}
 
-	if got := svc.interact(); got != interactDone {
+	if got := svc.interact(svc.done); got != interactDone {
 		t.Fatalf("after input: interact() = %v, want interactDone", got)
 	}
 	if len(h.cmds) != 3 {
@@ -184,7 +184,7 @@ func TestInteractQuitOnStopCommand(t *testing.T) {
 	svc := newTestService(t, strings.NewReader(DefaultStopCommand+"\n"))
 	svc.Handle(h)
 
-	if got := svc.interact(); got != interactQuit {
+	if got := svc.interact(svc.done); got != interactQuit {
 		t.Fatalf("interact() = %v, want interactQuit", got)
 	}
 	if h.stops != 1 {
@@ -218,10 +218,34 @@ func TestStopStopsFurtherReads(t *testing.T) {
 		t.Fatalf("second stop errors: %v", errs)
 	}
 
-	if got := svc.interact(); got != interactDone {
+	if got := svc.interact(svc.done); got != interactDone {
 		t.Fatalf("interact() after Stop = %v, want interactDone", got)
 	}
 	if src.reads != 0 {
 		t.Fatalf("stdin was read %d times after Stop", src.reads)
 	}
+}
+
+// TestInteractUsesItsOwnDoneChannel: interact read the struct field while
+// loop took the per-run channel. After Stop→Start the old loop saw the new
+// (open) channel, printed a prompt and raced the new loop for stdin.
+func TestInteractUsesItsOwnDoneChannel(t *testing.T) {
+	src := &countingReader{reader: strings.NewReader("one\n")}
+	svc := newTestService(t, src)
+
+	// The run this call belongs to is already stopped ...
+	stale := make(chan struct{})
+	close(stale)
+
+	// ... while the struct field points at a newer, open run.
+	svc.done = make(chan struct{})
+
+	if got := svc.interact(stale); got != interactDone {
+		t.Fatalf("interact(stale) = %v, want interactDone", got)
+	}
+
+	if src.reads != 0 {
+		t.Fatalf("a stopped run read stdin %d times", src.reads)
+	}
+	_ = svc.Stop()
 }

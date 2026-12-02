@@ -197,16 +197,23 @@ func Watch() error {
 	return rg.Watch()
 }
 
-// Stop stops the component and releases resources.
+// Stop stops every registered registry instance and releases their
+// resources.
+//
+// Stopping only the default leaked the others: the configuration permits
+// consul and redis side by side, the first one wins Default (and is the only
+// one Register/Load use), and the second kept its client pool open for the
+// life of the process while Clear dropped the only reference to it.
 func Stop() error {
-	rgMu.RLock()
-	rg := defaultRegistry
-	rgMu.RUnlock()
-	if rg == nil {
-		return nil
+	var errs error
+
+	for _, rg := range Registries() {
+		if err := rg.Stop(); err != nil {
+			errs = errors.Join(errs, err)
+		}
 	}
 
-	return rg.Stop()
+	return errs
 }
 
 /* }}} */

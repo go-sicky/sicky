@@ -115,3 +115,24 @@ func TestRawFormatFailureLeavesMimeAlone(t *testing.T) {
 		t.Errorf("body = %q, want it unchanged", m.Body)
 	}
 }
+
+// TestWireDecodedMetadataIsUsable: msgpack omits an empty map, so a message
+// published from a plain &Message{} decoded with Metadata == nil and the
+// first handler that called Set panicked with "assignment to entry in nil
+// map".
+func TestWireDecodedMetadataIsUsable(t *testing.T) {
+	src := &Message{Topic: "t", Mime: MsgJSON, Body: []byte(`{"ok":true}`)}
+
+	decoded := NewMessage(src.Raw())
+
+	if decoded.Metadata == nil {
+		t.Fatal("decoded metadata is nil")
+	}
+
+	// Must not panic.
+	decoded.Metadata.Set("trace_id", "abc")
+
+	if v, ok := decoded.Metadata.Get("trace_id"); !ok || v != "abc" {
+		t.Fatalf("metadata round-trip = %q/%v, want abc/true", v, ok)
+	}
+}

@@ -193,7 +193,12 @@ func (brk *Nats) Disconnect() error {
 
 	if conn != nil && !conn.IsClosed() {
 		for topic := range handlers {
-			if err := brk.Unsubscribe(topic); err != nil {
+			// forget=false: Disconnect tears down the live
+			// subscriptions but keeps the desired-state list, so the
+			// next Connect replays every handler. Passing the public
+			// Unsubscribe here used to delete the replay list and make
+			// a reconnect silently subscribe to nothing.
+			if err := brk.unsubscribe(topic, false); err != nil {
 				unsubErr = errors.Join(unsubErr, fmt.Errorf("nats broker unsubscribe (topic %s): %w", topic, err))
 			}
 		}
@@ -366,11 +371,29 @@ func (brk *Nats) Subscribe(topic string, h broker.Handler) error {
 
 	brk.subscriptions[topic] = sub
 
+	if h != nil {
+		// Desired state: Connect replays this list, so an explicitly
+		// subscribed topic must survive a Disconnect/Connect cycle just
+		// like one registered through Handle.
+		brk.handlers[topic] = h
+	}
+
 	return nil
 }
 
 // Unsubscribe removes a subscription.
+//
+// It forgets the topic as well: the handler is dropped from the replay list
+// Connect iterates, otherwise the next reconnect would resubscribe it and
+// retain the closure (and whatever it captures) for the process lifetime.
+// Disconnect wants the opposite and calls unsubscribe(topic, false).
 func (brk *Nats) Unsubscribe(topic string) error {
+	return brk.unsubscribe(topic, true)
+}
+
+// unsubscribe tears down the live subscription, optionally forgetting the
+// desired state as well.
+func (brk *Nats) unsubscribe(topic string, forget bool) error {
 	// Take the subscription out under the lock, then unsubscribe outside
 	// it: sub.Unsubscribe is a NATS server round-trip, and holding the
 	// write lock across it stalls every publish, handler and connect for
@@ -379,12 +402,11 @@ func (brk *Nats) Unsubscribe(topic string) error {
 	brk.mu.Lock()
 	sub := brk.subscriptions[topic]
 	delete(brk.subscriptions, topic)
-	// handlers is the replay list Connect iterates, so leaving the entry
-	// behind would resubscribe this topic on the next reconnect and retain
-	// the handler closure (and whatever it captures) for the process
-	// lifetime. Unsubscribe must forget the desired state, not just the
-	// live subscription.
-	delete(brk.handlers, topic)
+
+	if forget {
+		delete(brk.handlers, topic)
+	}
+
 	brk.mu.Unlock()
 
 	if sub == nil {

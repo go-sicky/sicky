@@ -145,7 +145,9 @@ func (rg *Local) Register(ins *registry.Instance) (err error) {
 				"error", err.Error(),
 			)
 
-			return fmt.Errorf("local registry mkdir (dir %s): %w", dir, err)
+			err = fmt.Errorf("local registry mkdir (dir %s): %w", dir, err)
+
+			return err
 		}
 	}
 
@@ -161,7 +163,9 @@ func (rg *Local) Register(ins *registry.Instance) (err error) {
 			"error", cerr.Error(),
 		)
 
-		return cerr
+		err = cerr
+
+		return err
 	}
 
 	file := filepath.Join(dir, ins.ID.String()+".json")
@@ -169,13 +173,17 @@ func (rg *Local) Register(ins *registry.Instance) (err error) {
 	// os.WriteFile follows symlinks: a planted link would push the
 	// registration into an attacker-chosen file.
 	if fi, lerr := os.Lstat(file); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("local registry write (file %s): %w", file, ErrLocalPathSymlink)
+		err = fmt.Errorf("local registry write (file %s): %w", file, ErrLocalPathSymlink)
+
+		return err
 	}
 
 	data, merr := json.Marshal(ins)
 	if merr != nil {
 		// Never write a 0-byte file that every later Load() cannot parse.
-		return fmt.Errorf("local registry marshal (instance %s): %w", ins.ID, merr)
+		err = fmt.Errorf("local registry marshal (instance %s): %w", ins.ID, merr)
+
+		return err
 	}
 
 	err = os.WriteFile(file, data, 0o600)

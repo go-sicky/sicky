@@ -175,11 +175,16 @@ func (r *Static) Stop() error {
 		}
 	}
 
+	// Set draining before releasing the lock: Start checks it under the
+	// same lock, and a Start landing in the window between Unlock and the
+	// store rebuilt the channels and added workers this Stop then waited
+	// for — a full StopTimeout, with draining left set forever.
+	r.draining.Store(true)
+
 	r.mu.Unlock()
 
 	// Bound the drain: a worker stuck in user code must not wedge the
 	// whole shutdown, and Start stays refused until they actually exit.
-	r.draining.Store(true)
 	if !utils.WaitGroupTimeout(&r.wg, utils.StopTimeout, func() { r.draining.Store(false) }) {
 		r.options.Logger.WarnContext(
 			r.ctx,

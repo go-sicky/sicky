@@ -221,6 +221,14 @@ func NewMessage(raw []byte) *Message {
 		if err := msgpack.Unmarshal(raw, m); err != nil {
 			return &Message{Body: raw, Mime: MsgRaw}
 		}
+
+		// An empty metadata map is omitted on the wire, so every message
+		// published from a plain &Message{} decodes with a nil map.
+		// Metadata.Set/Merge on a nil map panics — a handler that stamps
+		// an incoming message would crash the consumer.
+		if m.Metadata == nil {
+			m.Metadata = utils.NewMetadata()
+		}
 	} else {
 		m.Metadata = utils.NewMetadata()
 		m.Mime = MsgRaw

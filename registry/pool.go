@@ -251,6 +251,10 @@ func (p *Pool) RegisterInstance(ins *Instance) {
 // GetInstance looks up an instance.
 // The result is a deep copy: mutating it never races with pool writers.
 func (p *Pool) GetInstance(service string, id uuid.UUID) *Instance {
+	if p == nil {
+		return nil
+	}
+
 	p.RLock()
 	defer p.RUnlock()
 
@@ -263,6 +267,10 @@ func (p *Pool) GetInstance(service string, id uuid.UUID) *Instance {
 
 // UnregisterInstance removes an instance.
 func (p *Pool) UnregisterInstance(service string, id uuid.UUID) {
+	if p == nil {
+		return
+	}
+
 	p.Lock()
 	defer p.Unlock()
 
@@ -276,6 +284,10 @@ func (p *Pool) UnregisterInstance(service string, id uuid.UUID) {
 
 // GetInstances lists instances of a service.
 func (p *Pool) GetInstances(service string) map[uuid.UUID]*Instance {
+	if p == nil {
+		return nil
+	}
+
 	p.RLock()
 	defer p.RUnlock()
 

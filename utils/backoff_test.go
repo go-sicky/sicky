@@ -53,7 +53,17 @@ func TestLogSamplerGates(t *testing.T) {
 	}
 
 	time.Sleep(60 * time.Millisecond)
+
+	// Two calls were dropped in the closing window (the two after the
+	// second allow). The next emitted log must report them: clearing the
+	// counter at the rollover made suppressed permanently zero, so every
+	// caller's suppressed=N field was dead.
+	if ok, supp := s.Allow(); !ok || supp != 2 {
+		t.Fatalf("first log of the new window = (%v, %d), want (true, 2)", ok, supp)
+	}
+
+	// The count is consumed once, not repeated on every later log.
 	if ok, supp := s.Allow(); !ok || supp != 0 {
-		t.Fatalf("fresh window must allow with 0 suppressed, got (%v, %d)", ok, supp)
+		t.Fatalf("next log = (%v, %d), want (true, 0)", ok, supp)
 	}
 }

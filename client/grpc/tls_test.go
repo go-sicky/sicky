@@ -208,3 +208,39 @@ func TestDisconnectWithoutConnection(t *testing.T) {
 		t.Fatalf("Disconnect on a never-connected client = %v, want nil", err)
 	}
 }
+
+// TestDisconnectIsIdempotent: grpc.ClientConn.Close reports
+// ErrClientConnClosing on a second call, so a second shutdown pass used to
+// fail for a connection that was already down. The closeOnce guards the
+// channel, not the conn.
+func TestDisconnectIsIdempotent(t *testing.T) {
+	clt := New(&client.Options{Name: "grpc-idempotent-test"}, &Config{Addr: "127.0.0.1:1"})
+	if clt == nil {
+		t.Fatal("New returned nil")
+	}
+
+	if err := clt.Disconnect(); err != nil {
+		t.Fatalf("first disconnect: %v", err)
+	}
+
+	if err := clt.Disconnect(); err != nil {
+		t.Fatalf("second disconnect: %v", err)
+	}
+}
+
+// TestConnectAfterDisconnectIsRefused: Connect used to report success for
+// a client that could never carry another RPC.
+func TestConnectAfterDisconnectIsRefused(t *testing.T) {
+	clt := New(&client.Options{Name: "grpc-connect-after-test"}, &Config{Addr: "127.0.0.1:1"})
+	if clt == nil {
+		t.Fatal("New returned nil")
+	}
+
+	if err := clt.Disconnect(); err != nil {
+		t.Fatalf("disconnect: %v", err)
+	}
+
+	if err := clt.Connect(); !errors.Is(err, ErrClientDisconnected) {
+		t.Fatalf("Connect after Disconnect = %v, want ErrClientDisconnected", err)
+	}
+}

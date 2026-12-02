@@ -124,18 +124,7 @@ func New(opts *server.Options, cfg *Config) *HTTPServer {
 		metadata:      utils.NewMetadata(),
 	}
 
-	app := &http.Server{
-		Addr:              addr.String(),
-		ReadTimeout:       cfg.ReadTimeout,
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		WriteTimeout:      cfg.WriteTimeout,
-		IdleTimeout:       cfg.IdleTimeout,
-		MaxHeaderBytes:    cfg.MaxHeaderBytes,
-	}
-
-	app.SetKeepAlivesEnabled(!cfg.DisableKeepAlive)
-
-	srv.app = app
+	srv.app = srv.newApp()
 	var tr trace.Tracer
 	if tracer.Default() != nil {
 		tr = tracer.Default().Tracer(srv.Name())
@@ -224,6 +213,25 @@ func (srv *HTTPServer) Name() string {
 	return srv.options.Name
 }
 
+// newApp builds an *http.Server from the stored config. It is called on
+// every Start because net/http.Server is single-use: after Shutdown, Serve
+// returns ErrServerClosed forever. Reusing the instance made a restart
+// report Running() == true while the port refused every connection.
+func (srv *HTTPServer) newApp() *http.Server {
+	app := &http.Server{
+		Addr:              srv.addr.String(),
+		ReadTimeout:       srv.config.ReadTimeout,
+		ReadHeaderTimeout: srv.config.ReadHeaderTimeout,
+		WriteTimeout:      srv.config.WriteTimeout,
+		IdleTimeout:       srv.config.IdleTimeout,
+		MaxHeaderBytes:    srv.config.MaxHeaderBytes,
+	}
+
+	app.SetKeepAlivesEnabled(!srv.config.DisableKeepAlive)
+
+	return app
+}
+
 // Start starts the component.
 func (srv *HTTPServer) Start() error {
 	var (
@@ -237,6 +245,12 @@ func (srv *HTTPServer) Start() error {
 	stopping := srv.stopping
 	srv.RUnlock()
 	if running || stopping {
+		if stopping {
+			// A Stop is still draining; reporting success here would
+			// advertise a listener nothing serves.
+			return utils.ErrStopTimeout
+		}
+
 		// running
 		return nil
 	}
@@ -248,7 +262,12 @@ func (srv *HTTPServer) Start() error {
 	srv.Lock()
 
 	if srv.running || srv.stopping {
+		stopping := srv.stopping
 		srv.Unlock()
+
+		if stopping {
+			return utils.ErrStopTimeout
+		}
 
 		// running
 		return nil
@@ -346,6 +365,8 @@ func (srv *HTTPServer) Start() error {
 	srv.metadata.Set("name", srv.options.Name)
 	srv.metadata.Set("id", srv.options.ID.String())
 	srv.wg.Add(1)
+	// Fresh server per Start: http.Server is single-use after Shutdown.
+	srv.app = srv.newApp()
 	srv.app.Handler = srv.router
 	go func() {
 		defer srv.wg.Done()

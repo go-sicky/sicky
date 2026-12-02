@@ -2,13 +2,16 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	dto "github.com/prometheus/client_model/go"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/go-sicky/sicky/metrics"
 	sickytracer "github.com/go-sicky/sicky/tracer"
@@ -110,5 +113,29 @@ func TestStreamInterceptorsCount(t *testing.T) {
 		func(srv any, ss grpc.ServerStream) error { return nil })
 	if got := counterValue(metrics.ServerRequestsTotal.WithLabelValues("grpc", "/svc/M", "/svc/M", "OK")); got != before+1 {
 		t.Fatalf("server stream counter want %v got %v", before+1, got)
+	}
+}
+
+// TestGRPCStatusCodeClassifiesContextErrors: grpc converts a forwarded
+// context error after the interceptor chain returns, so the access logger
+// used to report Unknown for every timeout while the client was told
+// DeadlineExceeded.
+func TestGRPCStatusCodeClassifiesContextErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"nil", nil, codes.OK},
+		{"deadline", context.DeadlineExceeded, codes.DeadlineExceeded},
+		{"canceled", context.Canceled, codes.Canceled},
+		{"status", status.Error(codes.NotFound, "missing"), codes.NotFound},
+		{"plain", errors.New("boom"), codes.Unknown},
+	}
+
+	for _, tc := range cases {
+		if got := grpcStatusCode(tc.err); got != tc.want {
+			t.Errorf("grpcStatusCode(%s) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

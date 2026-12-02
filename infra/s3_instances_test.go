@@ -261,3 +261,29 @@ func TestClearS3All(t *testing.T) {
  * vim600: sw=4 ts=4 fdm=marker
  * vim<600: sw=4 ts=4
  */
+
+// TestS3PartialCredentialsRejected: the static credentials provider is only
+// installed when access_key is set, so a lone secret_key/session_token was
+// validated, ignored, and the SDK silently used its default chain (the EC2
+// instance role on a workload that meant to use a static key).
+func TestS3PartialCredentialsRejected(t *testing.T) {
+	for _, cfg := range []*S3Config{
+		{Region: "us-east-1", SecretKey: "secret"},
+		{Region: "us-east-1", SessionToken: "token"},
+		{Region: "us-east-1", SecretKey: "secret", SessionToken: "token"},
+	} {
+		if err := cfg.Validate(); !errors.Is(err, ErrS3AccessKeyEmpty) {
+			t.Errorf("Validate(%+v) = %v, want ErrS3AccessKeyEmpty", cfg, err)
+		}
+	}
+
+	// A complete static pair is valid, with or without a session token.
+	for _, cfg := range []*S3Config{
+		{Region: "us-east-1", AccessKey: "key", SecretKey: "secret"},
+		{Region: "us-east-1", AccessKey: "key", SecretKey: "secret", SessionToken: "token"},
+	} {
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", cfg, err)
+		}
+	}
+}

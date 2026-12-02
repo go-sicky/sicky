@@ -388,7 +388,23 @@ func (srv *TCPServer) safelyInvoke(op string, sess *Session, fn func() error) (e
 }
 
 // Send sends data.
+//
+// It routes through the pooled session when the connection is known:
+// Session.Send serializes concurrent writes and applies the configured
+// write deadline. Writing the raw conn interleaved frames with a concurrent
+// sess.Send and could block forever on a peer that stopped reading — the
+// exact failure the session mutex exists to prevent.
 func (srv *TCPServer) Send(c net.Conn, data []byte) error {
+	if sess := srv.pool.GetByConn(c); sess != nil {
+		if err := sess.Send(data); err != nil {
+			return fmt.Errorf("tcp send (remote %s): %w", remoteAddrString(c), err)
+		}
+
+		return nil
+	}
+
+	// Unknown connection (not accepted by this server): no session exists
+	// to lend a mutex or deadline, so write directly.
 	if _, err := c.Write(data); err != nil {
 		return fmt.Errorf("tcp send (remote %s): %w", remoteAddrString(c), err)
 	}
@@ -405,6 +421,10 @@ func (srv *TCPServer) Start() error {
 	stopping := srv.stopping
 	srv.RUnlock()
 	if running || stopping {
+		if stopping {
+			return utils.ErrStopTimeout
+		}
+
 		return nil
 	}
 
@@ -414,7 +434,12 @@ func (srv *TCPServer) Start() error {
 
 	srv.Lock()
 	if srv.running || srv.stopping {
+		stopping := srv.stopping
 		srv.Unlock()
+
+		if stopping {
+			return utils.ErrStopTimeout
+		}
 
 		return nil
 	}
@@ -727,6 +752,8 @@ func (srv *TCPServer) Stop() error {
 
 	// tcp config stores seconds as int (see AGENTS duration-unit note).
 	stopTimeout := time.Duration(srv.config.ShutdownTimeout) * time.Second
+	drained := true
+
 	if !utils.WaitGroupTimeout(&srv.acceptWg, stopTimeout, nil) {
 		srv.options.Logger.WarnContext(
 			srv.ctx,
@@ -738,6 +765,8 @@ func (srv *TCPServer) Stop() error {
 		)
 
 		errs = append(errs, utils.ErrStopTimeout)
+
+		drained = false
 	}
 
 	// Phase 2: close tracked connections so handler goroutines observe
@@ -752,21 +781,23 @@ func (srv *TCPServer) Stop() error {
 	srv.connsMu.Unlock()
 
 	// Bound the drain: a blocking handler must never wedge Stop forever.
-	waitDone := make(chan struct{})
-	go func() {
-		srv.wg.Wait()
-		close(waitDone)
-	}()
+	if !utils.WaitGroupTimeout(&srv.wg, stopTimeout, nil) {
+		errs = append(errs, utils.ErrStopTimeout)
 
-	select {
-	case <-waitDone:
-	case <-time.After(time.Duration(srv.config.ShutdownTimeout) * time.Second):
-		errs = append(errs, errors.New("tcp server shutdown timed out"))
+		drained = false
 	}
 
 	srv.Lock()
 	srv.running = false
-	srv.stopping = false
+
+	// Clear stopping only when the drain actually finished. Clearing it
+	// after a timeout let a Start bind a new listener while the old accept
+	// loop was still alive and re-reading srv.conn, and let Start add to
+	// the WaitGroup this Stop had already issued a Wait on.
+	if drained {
+		srv.stopping = false
+	}
+
 	srv.Unlock()
 
 	srv.options.Logger.InfoContext(

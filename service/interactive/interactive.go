@@ -221,7 +221,7 @@ func (s *Interactive) loop(done chan struct{}) {
 		default:
 		}
 
-		switch s.interact() {
+		switch s.interact(done) {
 		case interactContinue:
 			// A command was handled: keep reading.
 		case interactQuit:
@@ -337,7 +337,7 @@ func (s *Interactive) Handle(hdls ...Handler) {
 	}
 }
 
-func (s *Interactive) interact() interactResult {
+func (s *Interactive) interact(done <-chan struct{}) interactResult {
 	var p *color.Color
 
 	switch strings.ToLower(s.config.PromptColor) {
@@ -355,9 +355,12 @@ func (s *Interactive) interact() interactResult {
 		p = color.New(color.Bold, color.FgWhite)
 	}
 
-	// Stop() (or a shutdown elsewhere) must not print another prompt.
+	// Stop() (or a shutdown elsewhere) must not print another prompt. Read
+	// the channel of this run, not the struct field: Start replaces the
+	// field, so an old loop that read it would wait on the new run's open
+	// channel, issue a second prompt and race the new reader for stdin.
 	select {
-	case <-s.done:
+	case <-done:
 		return interactDone
 	default:
 	}

@@ -153,8 +153,19 @@ func NewManager(cfg *ManagerConfig, appName, appVersion string) *Manager {
 	}
 
 	m.metricsRegistry = prometheus.NewRegistry()
-	cs := slices.Collect(maps.Values(metrics.GetAll()))
-	m.metricsRegistry.MustRegister(cs...)
+
+	// Register one at a time instead of MustRegister: metrics.Register is
+	// keyed by name, so an application that aliases a collector under a
+	// second name puts the same collector in this slice twice and
+	// MustRegister panics — a registration convenience that kills the
+	// process on the next Run. AlreadyRegistered is exactly that case.
+	for _, c := range slices.Collect(maps.Values(metrics.GetAll())) {
+		if err := m.metricsRegistry.Register(c); err != nil {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
+				logger.Warn("metrics collector registration failed", "error", err.Error())
+			}
+		}
+	}
 
 	return m
 }
@@ -941,8 +952,12 @@ func (m *Manager) probeComponents(reqCtx context.Context) []componentHealth {
 			ping:       func(ctx context.Context) error { return infra.PingElastic(ctx) },
 		},
 		{
+			// A bucket-less S3 client cannot be probed: PingS3 returns nil
+			// for want of a bucket to HeadBucket, and reporting that as
+			// "healthy" claimed a working endpoint that was never contacted.
+			// not_configured is the honest status.
 			name:       componentS3,
-			configured: func() bool { return infra.GetS3() != nil },
+			configured: func() bool { return infra.GetS3() != nil && infra.GetS3Bucket() != "" },
 			ping:       func(ctx context.Context) error { return infra.PingS3(ctx) },
 		},
 		{name: componentRistretto, local: func() (bool, bool) { return infra.GetRistretto() != nil, false }},
@@ -1026,7 +1041,7 @@ func (m *Manager) probeComponents(reqCtx context.Context) []componentHealth {
 		instance := name
 		defs = append(defs, checkDef{
 			name:       componentS3 + ":" + instance,
-			configured: func() bool { return infra.GetS3(instance) != nil },
+			configured: func() bool { return infra.GetS3(instance) != nil && infra.GetS3Bucket(instance) != "" },
 			ping:       func(ctx context.Context) error { return infra.PingS3(ctx, instance) },
 		})
 	}
@@ -1171,13 +1186,22 @@ func (m *Manager) probeComponents(reqCtx context.Context) []componentHealth {
 
 	wg.Wait()
 
-	// Business checkers registered via RegisterHealthChecker run under the
-	// same timeout and join the component list after the infra checks.
+	// Business checkers registered via RegisterHealthChecker join the
+	// component list after the infra checks, on their own budget.
+	//
+	// Reusing the infra ctx made this phase start with whatever the ping
+	// fan-out left of the 2s: one slow backend expired it, and every
+	// checker then failed instantly with "did not return within 2s"
+	// without ever running. /ready answered 503 for an application that
+	// was never measured.
+	bizCtx, bizCancel := context.WithTimeout(context.WithoutCancel(reqCtx), healthCheckTimeout)
+	defer bizCancel()
+
 	j := len(defs)
 	for name, check := range bizChecks {
 		ch := componentHealth{Name: name, Status: statusHealthy}
 		start := time.Now()
-		cerr := runCheck(ctx, healthCheckTimeout, check)
+		cerr := runCheck(bizCtx, healthCheckTimeout, check)
 		metrics.ManagerHealthCheckDuration.WithLabelValues(name).Observe(time.Since(start).Seconds())
 		if err := cerr; err != nil {
 			ch.Status = statusUnhealthy

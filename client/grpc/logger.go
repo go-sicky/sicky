@@ -41,21 +41,21 @@ import (
 
 // NewClientLoggerInterceptor creates a new ClientLoggerInterceptor.
 func NewClientLoggerInterceptor(l logger.GeneralLogger) grpc.UnaryClientInterceptor {
+	if l == nil {
+		l = logger.Logger
+	}
+
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		attributes := map[string]any{
-			"method": method,
-			"target": cc.Target(),
+		// Guarded: this runs on every unary call, and the variadic call
+		// allocates its argument slice even when the default InfoLevel
+		// discards the record. Static key/value pairs also keep the field
+		// order stable (a map ranged into a slice did not).
+		if l.Enabled(logger.DebugLevel) {
+			l.LogContext(ctx, logger.DebugLevel, "grpc.call",
+				"method", method,
+				"target", cc.Target(),
+			)
 		}
-
-		// Extract attributes
-		args := make([]any, 0, 2*len(attributes))
-		for k, v := range attributes {
-			args = append(args, k, v)
-		}
-
-		lv := logger.DebugLevel
-		msg := "grpc.call"
-		l.LogContext(ctx, lv, msg, args...)
 
 		return invoker(ctx, method, req, reply, cc, opts...)
 	}

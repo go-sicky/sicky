@@ -48,18 +48,55 @@ import (
 var serverPID = os.Getpid()
 
 // LoggerConfig is a grpc component.
+//
+// The level fields mirror Config.AccessLogger: they were parsed, validated
+// and then dropped because the interceptors were built with the Logger
+// alone, so access_level/client_error_level/server_error_level did nothing.
 type LoggerConfig struct {
-	Logger logger.GeneralLogger
+	Logger           logger.GeneralLogger
+	AccessLevel      string
+	ClientErrorLevel string
+	ServerErrorLevel string
 }
 
 func loggerConfigDefault(config ...LoggerConfig) LoggerConfig {
+	cfg := LoggerConfig{Logger: logger.Logger}
 	if len(config) > 0 {
-		return config[0]
+		cfg = config[0]
 	}
 
-	return LoggerConfig{
-		Logger: logger.Logger,
+	if cfg.Logger == nil {
+		cfg.Logger = logger.Logger
 	}
+
+	if cfg.AccessLevel == "" {
+		cfg.AccessLevel = "debug"
+	}
+
+	if cfg.ClientErrorLevel == "" {
+		cfg.ClientErrorLevel = "warn"
+	}
+
+	if cfg.ServerErrorLevel == "" {
+		cfg.ServerErrorLevel = "error"
+	}
+
+	return cfg
+}
+
+// rpcLogLevel maps an RPC outcome to the configured access level. Client
+// errors (codes below Internal) use client_error_level, server-side failures
+// use server_error_level, success uses access_level.
+func rpcLogLevel(cfg LoggerConfig, err error) logger.Level {
+	if err == nil {
+		return logger.LogLevel(cfg.AccessLevel)
+	}
+
+	if grpcStatusCode(err) < codes.Internal {
+		return logger.LogLevel(cfg.ClientErrorLevel)
+	}
+
+	return logger.LogLevel(cfg.ServerErrorLevel)
 }
 
 // Constant error text for the access log of a panicking handler. The panic
@@ -145,17 +182,15 @@ func NewAccessLoggerInterceptor(config ...LoggerConfig) grpc.UnaryServerIntercep
 				panic(r)
 			}
 
-			code := status.Code(err).String()
+			code := grpcStatusCode(err).String()
 			metrics.ObserveServerRequest("grpc", info.FullMethod, info.FullMethod, code, end.Sub(start))
 
-			ll := logger.DebugLevel
+			ll := rpcLogLevel(cfg, err)
 			msg := "grpc.request"
 			if err != nil {
-				ll = logger.ErrorLevel
-
 				// Report the real gRPC code so error-rate dashboards see
 				// failures instead of a hardcoded 200.
-				args[3] = int(status.Code(err))
+				args[3] = int(grpcStatusCode(err))
 				args = append(args, "error", err.Error())
 			}
 
@@ -164,6 +199,25 @@ func NewAccessLoggerInterceptor(config ...LoggerConfig) grpc.UnaryServerIntercep
 
 		return handler(ctx, req)
 	}
+}
+
+// grpcStatusCode classifies an RPC error the same way the client will.
+//
+// status.Code alone cannot see a forwarded context error: grpc converts it
+// with status.FromContextError after the interceptor chain returns, so a
+// handler that returns ctx.Err() was logged and counted as Unknown while
+// the client was told DeadlineExceeded. Timeouts are the most common gRPC
+// failure, and they all landed in the generic error bucket.
+func grpcStatusCode(err error) codes.Code {
+	if err == nil {
+		return codes.OK
+	}
+
+	if st, ok := status.FromError(err); ok {
+		return st.Code()
+	}
+
+	return status.FromContextError(err).Code()
 }
 
 // NewStreamAccessLoggerInterceptor creates a new StreamAccessLoggerInterceptor.
@@ -200,17 +254,15 @@ func NewStreamAccessLoggerInterceptor(config ...LoggerConfig) grpc.StreamServerI
 				panic(r)
 			}
 
-			code := status.Code(err).String()
+			code := grpcStatusCode(err).String()
 			metrics.ObserveServerRequest("grpc", info.FullMethod, info.FullMethod, code, end.Sub(start))
 
-			ll := logger.DebugLevel
+			ll := rpcLogLevel(cfg, err)
 			msg := "grpc.stream"
 			if err != nil {
-				ll = logger.ErrorLevel
-
 				// Report the real gRPC code so error-rate dashboards see
 				// failures instead of a hardcoded 200.
-				args[3] = int(status.Code(err))
+				args[3] = int(grpcStatusCode(err))
 				args = append(args, "error", err.Error())
 			}
 

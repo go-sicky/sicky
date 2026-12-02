@@ -4,7 +4,7 @@
 
 A modular, extensible Go framework for building robust microservices and networked applications.
 
-[![Go Version](https://img.shields.io/badge/Go-1.26.9-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26.10-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Go-Sicky provides a unified, pluggable architecture that abstracts away infrastructure, communication protocols, and service management, letting you focus on business logic.
@@ -72,7 +72,7 @@ Go-Sicky provides a unified, pluggable architecture that abstracts away infrastr
 
 ## Installation
 
-Requires Go 1.26.9 or later.
+Requires Go 1.26.10 or later (scaffolded projects pin `go 1.27.0`).
 
 ```bash
 go install github.com/go-sicky/sicky/cmd/sicky@latest
@@ -252,7 +252,7 @@ Config files are searched in order (`sicky.go:254-261`):
 Prefix the config path with a scheme for remote providers:
 
 ```bash
--c consul://localhost:8500/myapp/config
+-C consul://localhost:8500/myapp/config
 ```
 
 ### Environment Variables
@@ -266,6 +266,12 @@ SICKY_INFRA_REDIS_ADDR=localhost:6379
 ```
 
 ### Core Configuration
+
+> The comments below are annotations for this document, not JSON. viper's
+> `json` decoder rejects `//`, so delete them before use. Each infra/registry/
+> broker block is **presence-means-enabled**: copying the whole example starts
+> every component and aborts on the placeholder DSNs. Keep one block per
+> component you actually run.
 
 ```json
 {
@@ -589,7 +595,7 @@ _ = infra.GetBun().NewSelect().Model(&users).Scan(ctx)
 // Ristretto (cache)
 cache := infra.GetRistretto()
 cache.Set("token:123", userData, 1)
-val, _ = cache.Get("token:123")
+cached, ok := cache.Get("token:123")
 
 // Badger (KV store)
 _ = infra.GetBadger().Update(func(txn *badger.Txn) error {
@@ -735,8 +741,9 @@ All 11 commands are registered and implemented (`cli/sicky.go` `Run()`):
 sicky new myapp --type standard --module github.com/myorg/myapp
 # Optional: --output/-o <dir> (default "."), --no-grpc, --fiber/--fiber=false, --http
 # --model User,Order: generate bun models and wire them into the new project
-# (requires --type standard and an HTTP server; standard projects generate the
-# app/auth/HTTP layering — handler/auth.http.go, service/auth.go, app/)
+# (requires --type standard and --http; the app/auth/HTTP layering —
+# handler/auth.http.go, service/auth.go, app/ — is generated only when both
+# are selected, and --no-auth drops the auth example)
 
 # Scaffold an MCP server
 sicky new my-mcp --type mcp --module github.com/myorg/my-mcp

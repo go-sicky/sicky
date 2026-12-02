@@ -148,6 +148,7 @@ func pingS3Bucket(ctx context.Context, client *s3.Client, bucket, label string) 
 var (
 	ErrS3RegionEmpty    = errors.New("infra: s3 region is empty")
 	ErrS3SecretEmpty    = errors.New("infra: s3 secret_key is empty")
+	ErrS3AccessKeyEmpty = errors.New("infra: s3 access_key is empty but secret_key/session_token is set")
 	ErrS3TimeoutInvalid = errors.New("infra: s3 timeout is negative")
 )
 
@@ -452,6 +453,15 @@ func (c *S3Config) validateShape() error {
 
 	if strings.TrimSpace(c.AccessKey) != "" && strings.TrimSpace(c.SecretKey) == "" {
 		return ErrS3SecretEmpty
+	}
+
+	// The credentials provider is only installed when access_key is set, so
+	// a secret or token without it was accepted and then silently ignored:
+	// the SDK fell back to its default chain and, on EC2, authenticated as
+	// the instance role instead of the intended static key.
+	if strings.TrimSpace(c.AccessKey) == "" &&
+		(strings.TrimSpace(c.SecretKey) != "" || strings.TrimSpace(c.SessionToken) != "") {
+		return ErrS3AccessKeyEmpty
 	}
 
 	if c.Timeout < 0 || c.RequestTimeoutSec < 0 {

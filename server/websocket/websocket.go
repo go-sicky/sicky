@@ -48,6 +48,7 @@ import (
 
 	"github.com/go-sicky/sicky/metrics"
 	"github.com/go-sicky/sicky/server"
+	serverfiber "github.com/go-sicky/sicky/server/fiber"
 	"github.com/go-sicky/sicky/utils"
 )
 
@@ -73,7 +74,12 @@ type WebsocketServer struct {
 	advertiseAddr net.Addr
 	metadata      utils.Metadata
 	handlers      atomic.Pointer[[]Handler]
-	reaperDone    chan struct{}
+	// pool is this server's own session pool. It used to be the
+	// package-wide SessionPool, so a second server shared the first one's
+	// sessions: its MaxSessions counted them and the first server's reaper
+	// pinged and closed them.
+	pool       *Pool
+	reaperDone chan struct{}
 	// capLog throttles the session-cap rejection log. operator runs once
 	// per connection, so a cap-reject storm would otherwise turn the
 	// guard itself into a log flood.
@@ -143,9 +149,18 @@ func New(opts *server.Options, cfg *Config) *WebsocketServer {
 			// client (pod network, VPC, LAN) forge X-Forwarded-For and
 			// rewrite the client IP every OnConnect handler sees.
 			TrustProxyConfig: fiber.TrustProxyConfig{Loopback: true, Proxies: cfg.TrustProxies},
+			// fiber's defaults echo the panic value to the client and log
+			// nothing: recover's DefaultPanicHandler wraps the value as the
+			// error and DefaultErrorHandler sends err.Error(). Mirror
+			// server/fiber so any route mounted on srv.App() answers a
+			// generic 500 and keeps the value plus stack server-side.
+			ErrorHandler: serverfiber.NewErrorHandler(),
 		},
 	)
-	app.Use(recovermiddleware.New(recovermiddleware.ConfigDefault))
+	app.Use(recovermiddleware.New(recovermiddleware.Config{
+		EnableStackTrace: false,
+		PanicHandler:     serverfiber.NewPanicHandler(opts.Logger, "websocket"),
+	}))
 	srv.app = app
 	srv.options.Logger.InfoContext(
 		srv.ctx,
@@ -185,13 +200,9 @@ func New(opts *server.Options, cfg *Config) *WebsocketServer {
 	}))
 	server.Set(srv)
 
-	// Generate pool
-	poolMu.Lock()
-	if SessionPool == nil {
-		SessionPool = NewPool(cfg.PingDuration, cfg.MaxIdleDuration)
-	}
-
-	poolMu.Unlock()
+	// One pool per server: MaxSessions and the idle reaper must see only
+	// this server's connections.
+	srv.pool = NewPool(cfg.PingDuration, cfg.MaxIdleDuration)
 
 	// One log per second is enough to see a cap storm without becoming one.
 	srv.capLog = utils.NewLogSampler(1, time.Second)
@@ -248,8 +259,8 @@ func (srv *WebsocketServer) recoverConn(conn *websocket.Conn) {
 			"stack", string(debug.Stack()),
 		)
 
-		if SessionPool != nil {
-			SessionPool.RemoveByConn(conn)
+		if srv.pool != nil {
+			srv.pool.RemoveByConn(conn)
 		}
 	}
 }
@@ -299,7 +310,13 @@ func (srv *WebsocketServer) Start() error {
 	stopping := srv.stopping
 	srv.RUnlock()
 	if running || stopping {
-		// running, or a Stop is still draining
+		if stopping {
+			// A Stop is still draining. Reporting success here would let
+			// the caller advertise a listener nothing serves.
+			return utils.ErrStopTimeout
+		}
+
+		// running
 		return nil
 	}
 
@@ -309,7 +326,12 @@ func (srv *WebsocketServer) Start() error {
 
 	if srv.running || srv.stopping {
 		// double-checked: a concurrent Start or an in-flight Stop won the race
+		stopping := srv.stopping
 		srv.Unlock()
+
+		if stopping {
+			return utils.ErrStopTimeout
+		}
 
 		return nil
 	}
@@ -458,8 +480,8 @@ func (srv *WebsocketServer) startReaper() chan struct{} {
 			case <-done:
 				return
 			case <-t.C:
-				if SessionPool != nil {
-					SessionPool.Purge()
+				if srv.pool != nil {
+					srv.pool.Purge()
 				}
 			}
 		}
@@ -509,23 +531,18 @@ func (srv *WebsocketServer) Stop() error {
 	}
 
 	// Bound the wait: a blocking handler must never wedge shutdown forever.
-	waitDone := make(chan struct{})
-	go func() {
-		srv.wg.Wait()
-		close(waitDone)
-	}()
+	// onDrained clears stopping only when the group actually drains (even
+	// after the timeout), so a Start cannot add goroutines to the very
+	// WaitGroup this Stop is still waiting on.
+	drained := utils.WaitGroupTimeout(&srv.wg, timeout+time.Second, func() {
+		srv.Lock()
+		srv.stopping = false
+		srv.Unlock()
+	})
 
-	select {
-	case <-waitDone:
-	case <-time.After(timeout + time.Second):
-		stopErr = errors.Join(stopErr, errors.New("websocket server shutdown timed out"))
+	if !drained {
+		stopErr = errors.Join(stopErr, utils.ErrStopTimeout)
 	}
-
-	// Clear stopping only once the drain is over: until then a Start would
-	// add goroutines to the very WaitGroup this Stop is still draining.
-	srv.Lock()
-	srv.stopping = false
-	srv.Unlock()
 
 	srv.options.Logger.InfoContext(
 		srv.ctx,
@@ -684,7 +701,7 @@ func (srv *WebsocketServer) operator(c *websocket.Conn) {
 	// peer (mirrors the TCP accept loop): every upgrade already costs a
 	// goroutine, so rejecting here keeps a flood of simultaneous idle
 	// upgrades from pinning the process.
-	if srv.config.MaxSessions > 0 && SessionPool != nil && SessionPool.Length() >= srv.config.MaxSessions {
+	if srv.config.MaxSessions > 0 && srv.pool != nil && srv.pool.Length() >= srv.config.MaxSessions {
 		// Sampled: a cap-reject storm under flood must not log-DoS.
 		if allow, suppressed := srv.capLog.Allow(); allow {
 			args := []any{
@@ -716,8 +733,8 @@ func (srv *WebsocketServer) operator(c *websocket.Conn) {
 	)
 
 	sess := NewSession(c)
-	if SessionPool != nil {
-		SessionPool.Put(sess)
+	if srv.pool != nil {
+		srv.pool.Put(sess)
 	}
 
 	metrics.ServerConnections.WithLabelValues("websocket").Inc()

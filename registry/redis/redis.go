@@ -33,6 +33,7 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -43,6 +44,10 @@ import (
 	"github.com/go-sicky/sicky/metrics"
 	"github.com/go-sicky/sicky/registry"
 )
+
+// ErrWatchStopped is returned by Watch after Stop: the component context
+// is canceled permanently, so no watcher can be started again.
+var ErrWatchStopped = errors.New("redis registry: stopped, cannot watch again")
 
 // Redis is a redis component.
 type Redis struct {
@@ -149,7 +154,9 @@ func (rg *Redis) Register(ins *registry.Instance) (err error) {
 	if merr != nil {
 		// A marshal failure must fail the registration instead of storing
 		// an empty/corrupt value that every later Load() cannot parse.
-		return fmt.Errorf("redis registry marshal (instance %s): %w", ins.ID, merr)
+		err = fmt.Errorf("redis registry marshal (instance %s): %w", ins.ID, merr)
+
+		return err
 	}
 
 	_, err = rg.client.HSet(rg.ctx, rg.config.InstanceKey, ins.ID.String(), string(data)).Result()
@@ -179,19 +186,22 @@ func (rg *Redis) Register(ins *registry.Instance) (err error) {
 		"instance_id", ins.ID.String(),
 	)
 
-	_, err = rg.client.Publish(rg.ctx, rg.config.NotifyKey, ins.ID.String()).Result()
-	if err != nil {
-		rg.options.Logger.ErrorContext(
+	// The notification is best-effort: HSet already succeeded, so the
+	// instance is registered and discoverable through Load. A transient
+	// Redis failover on the PUBLISH used to fail Register, and Run responds
+	// by stopping and deregistering a healthy service. Watchers recover on
+	// the next pool purge tick; reporting failure here only destroys a
+	// working registration.
+	if _, perr := rg.client.Publish(rg.ctx, rg.config.NotifyKey, ins.ID.String()).Result(); perr != nil {
+		rg.options.Logger.WarnContext(
 			rg.ctx,
 			"publish register notification failed",
 			"registry", rg.String(),
 			"id", rg.options.ID,
 			"name", rg.options.Name,
 			"instance_id", ins.ID.String(),
-			"error", err.Error(),
+			"error", perr.Error(),
 		)
-
-		return err
 	}
 
 	return nil
@@ -226,9 +236,22 @@ func (rg *Redis) Deregister(id uuid.UUID) (err error) {
 		"instance_id", id.String(),
 	)
 
-	_, err = rg.client.Publish(rg.ctx, rg.config.NotifyKey, id.String()).Result()
+	// Best-effort for the same reason as Register: the entry is already
+	// gone, and a failed PUBLISH must not turn a clean shutdown into a
+	// reported error.
+	if _, perr := rg.client.Publish(rg.ctx, rg.config.NotifyKey, id.String()).Result(); perr != nil {
+		rg.options.Logger.WarnContext(
+			rg.ctx,
+			"publish deregister notification failed",
+			"registry", rg.String(),
+			"id", rg.options.ID,
+			"name", rg.options.Name,
+			"instance_id", id.String(),
+			"error", perr.Error(),
+		)
+	}
 
-	return err
+	return nil
 }
 
 // CheckInstance checks instance liveness.
@@ -304,7 +327,18 @@ func (rg *Redis) Load() (instances []*registry.Instance, err error) {
 
 // Watch watches for changes. It is idempotent: repeated calls return nil
 // without opening a second PubSub subscription.
-func (rg *Redis) Watch() error {
+//
+// After Stop the component context is canceled for good, so a Watch that
+// reported success would leave discovery on the purge tick (or on nothing)
+// while every signal said the watcher was live. This mirrors
+// registry/local.
+func (rg *Redis) Watch() (err error) {
+	defer func() { metrics.RegistryOpsTotal.WithLabelValues("redis", "watch", metrics.ResultOf(err)).Inc() }()
+
+	if rg.ctx.Err() != nil {
+		return ErrWatchStopped
+	}
+
 	rg.watchOnce.Do(func() {
 		rg.startWatch()
 	})

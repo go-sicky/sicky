@@ -53,6 +53,11 @@ var (
 	ErrInternalError = errors.New("internal error")
 	// ErrServerNotInitialized is a shared protocol value.
 	ErrServerNotInitialized = errors.New("server not initialized")
+	// ErrSessionOutboxFull reports that an SSE client's response queue is
+	// full and the frame was dropped. The transport cannot block the serve
+	// loop, but the drop must be visible: the POST that queued the message
+	// already answered 202.
+	ErrSessionOutboxFull = errors.New("mcp http transport: session outbox full")
 )
 
 // JSON-RPC 2.0 error codes.
@@ -143,8 +148,16 @@ type Response struct {
 }
 
 // NewResponse creates a new Response.
+//
+// A result that cannot be marshaled becomes an internal-error response.
+// Discarding the error produced {"jsonrpc":"2.0","id":3} — neither result
+// nor error, which JSON-RPC forbids and which leaves the client waiting on
+// an id it can never resolve.
 func NewResponse(id *RequestID, result any) *Response {
-	data, _ := json.Marshal(result)
+	data, err := json.Marshal(result)
+	if err != nil {
+		return NewErrorResponse(id, ErrCodeInternalError, ErrInternalError.Error())
+	}
 
 	return &Response{
 		JSONRPC: JSONRPCVersion,

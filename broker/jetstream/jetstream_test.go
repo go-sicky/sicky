@@ -220,3 +220,63 @@ func TestSubscribeReleasesLockBeforeServerRoundTrip(t *testing.T) {
 		t.Fatal("topic still reserved in brk.pending after a failed subscribe")
 	}
 }
+
+// TestUnsubscribeForgetsReplayState pins the contract the other two backends
+// already had: a topic removed through Unsubscribe must not be replayed by
+// the next Connect, or the handler closure lives for the process lifetime.
+func TestUnsubscribeForgetsReplayState(t *testing.T) {
+	brk := New(&broker.Options{Name: "jetstream-unsubscribe-test"}, &Config{})
+	if brk == nil {
+		t.Fatal("New returned nil (config rejected)")
+	}
+
+	const topic = "orders.created"
+
+	brk.mu.Lock()
+	brk.handlers[topic] = func(*broker.Message) error { return nil }
+	brk.handlers["orders.cancelled"] = func(*broker.Message) error { return nil }
+	brk.mu.Unlock()
+
+	if err := brk.Unsubscribe(topic); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+
+	brk.mu.RLock()
+	_, kept := brk.handlers[topic]
+	_, otherKept := brk.handlers["orders.cancelled"]
+	brk.mu.RUnlock()
+
+	if kept {
+		t.Fatal("unsubscribed topic is still in brk.handlers")
+	}
+
+	if !otherKept {
+		t.Fatal("Unsubscribe dropped an unrelated replay entry")
+	}
+}
+
+// TestDisconnectKeepsReplayState: Disconnect must keep the desired state.
+func TestDisconnectKeepsReplayState(t *testing.T) {
+	brk := New(&broker.Options{Name: "jetstream-disconnect-replay-test"}, &Config{})
+	if brk == nil {
+		t.Fatal("New returned nil (config rejected)")
+	}
+
+	const topic = "orders.created"
+
+	brk.mu.Lock()
+	brk.handlers[topic] = func(*broker.Message) error { return nil }
+	brk.mu.Unlock()
+
+	if err := brk.unsubscribe(topic, false); err != nil {
+		t.Fatalf("unsubscribe(forget=false): %v", err)
+	}
+
+	brk.mu.RLock()
+	_, kept := brk.handlers[topic]
+	brk.mu.RUnlock()
+
+	if !kept {
+		t.Fatal("Disconnect dropped the replay entry: the next Connect would subscribe to nothing")
+	}
+}

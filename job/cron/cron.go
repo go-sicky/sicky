@@ -125,8 +125,6 @@ func (job *Cron) Add(task *Task) error {
 		task.ID = uuid.New()
 	}
 
-	job.tasks = append(job.tasks, task)
-
 	if job.running && job.scheduler != nil && task.Handler != nil {
 		if _, err := job.scheduler.NewJob(
 			gocron.CronJob(task.Expression, true),
@@ -134,9 +132,14 @@ func (job *Cron) Add(task *Task) error {
 		); err != nil {
 			metrics.JobRegisteredTotal.WithLabelValues("cron", "error").Inc()
 
+			// Do not keep a task that failed registration: the next Start
+			// would retry it, and a later Add of the same task would run
+			// it twice.
 			return err
 		}
 	}
+
+	job.tasks = append(job.tasks, task)
 
 	metrics.JobRegisteredTotal.WithLabelValues("cron", "ok").Inc()
 
@@ -164,6 +167,8 @@ func (job *Cron) Start() error {
 
 	job.scheduler = sch
 
+	var regErrs []error
+
 	// Register all pre-added tasks
 	for _, task := range job.tasks {
 		if task == nil || task.Handler == nil {
@@ -187,9 +192,24 @@ func (job *Cron) Start() error {
 				"task_id", task.ID.String(),
 				"error", err.Error(),
 			)
+
+			regErrs = append(regErrs, fmt.Errorf("cron task %s (expression %q): %w", task.ID, task.Expression, err))
 		} else {
 			metrics.JobRegisteredTotal.WithLabelValues("cron", "ok").Inc()
 		}
+	}
+
+	if len(regErrs) > 0 {
+		// Report instead of starting a scheduler that silently lacks a
+		// task. The orchestrator treats a nil Start as success and would
+		// advertise a service whose job never fires.
+		job.scheduler = nil
+
+		if serr := sch.Shutdown(); serr != nil {
+			regErrs = append(regErrs, fmt.Errorf("cron scheduler shutdown after failed registration: %w", serr))
+		}
+
+		return errors.Join(regErrs...)
 	}
 
 	job.scheduler.Start()
@@ -223,13 +243,17 @@ func (job *Cron) Stop() error {
 	// the next Start() return early against an already dead scheduler, so
 	// every task would stop firing while the metrics still said "running".
 	job.running = false
+	// Set under the lock Start checks: storing it after Unlock let a Start
+	// build a scheduler this Stop then shut down, reporting success while
+	// the new scheduler kept firing — or timing out and leaving draining
+	// set forever.
+	job.draining.Store(true)
 	metrics.JobRunning.WithLabelValues("cron").Set(0)
 	job.Unlock()
 
 	// Shutdown waits for in-flight jobs: bound it, and never hold the
 	// lock while waiting - a concurrent Start would block on it, which is
 	// the same unbounded shutdown wait this bound exists to remove.
-	job.draining.Store(true)
 
 	shutdownErr := make(chan error, 1)
 	drained := utils.WaitTimeout(func() { shutdownErr <- sch.Shutdown() }, utils.StopTimeout, func() {

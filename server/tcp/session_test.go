@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-sicky/sicky/server"
+	"github.com/go-sicky/sicky/utils"
 )
 
 type noopHandler struct{}
@@ -178,5 +179,70 @@ func TestServerMaxMessageBytes(t *testing.T) {
 
 	if got := h.sum(); got != 60 {
 		t.Fatalf("delivered = %d, want 60 (excess must be dropped)", got)
+	}
+}
+
+type captureSessionHandler struct {
+	noopHandler
+	sessions chan *Session
+}
+
+func (h *captureSessionHandler) OnConnect(s *Session) error {
+	select {
+	case h.sessions <- s:
+	default:
+	}
+
+	return nil
+}
+
+// TestServerSendRoutesThroughSession: Send wrote the raw net.Conn, skipping
+// the per-session write mutex and write deadline. The observable proxy is
+// Session.touch: a write that goes through Session.Send refreshes
+// LastActive, a raw conn.Write does not.
+func TestServerSendRoutesThroughSession(t *testing.T) {
+	h := &captureSessionHandler{sessions: make(chan *Session, 1)}
+	srv := New(
+		&server.Options{Name: "tcp-send-session-test"},
+		&Config{Network: "tcp", Address: "127.0.0.1:0", BufferSize: 1024},
+	)
+	srv.Handle(h)
+
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	defer func() {
+		// The client closes first (defer LIFO), so the server-side socket
+		// may already be down when Stop drains it.
+		if err := srv.Stop(); err != nil && !utils.IsClosedConnError(err) {
+			t.Fatalf("stop: %v", err)
+		}
+	}()
+
+	client, err := net.Dial("tcp", srv.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	defer client.Close()
+
+	var sess *Session
+
+	select {
+	case sess = <-h.sessions:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no session was created")
+	}
+
+	before := sess.lastActive()
+	time.Sleep(5 * time.Millisecond)
+
+	if err := srv.Send(sess.Conn(), []byte("ping")); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	if after := sess.lastActive(); !after.After(before) {
+		t.Fatal("Send did not route through Session.Send (LastActive not refreshed): it bypassed the write mutex and deadline")
 	}
 }

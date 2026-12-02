@@ -31,6 +31,7 @@
 package utils
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"testing"
@@ -153,3 +154,31 @@ func TestXMLAnyBytes(t *testing.T) {
  * vim600: sw=4 ts=4 fdm=marker
  * vim<600: sw=4 ts=4
  */
+
+type debugContextHolder struct {
+	Context context.Context
+	Name    string
+}
+
+// TestPrintContextInternalsDoesNotPanic: the function called reflect .Elem
+// on a non-pointer, so it panicked on the input it exists for — every
+// *.Options carries a Context whose dynamic type is a value
+// (context.Background() returns backgroundCtx, a struct value).
+func TestPrintContextInternalsDoesNotPanic(t *testing.T) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.Fatalf("PrintContextInternals panicked: %v", rec)
+		}
+	}()
+
+	holder := debugContextHolder{Context: context.Background(), Name: "value"}
+	PrintContextInternals(holder, false)
+	PrintContextInternals(&holder, false)
+
+	var nilHolder *debugContextHolder
+	PrintContextInternals(nilHolder, false)
+
+	PrintContextInternals(nil, false)
+	PrintContextInternals(context.Background(), false)
+	PrintContextInternals(context.TODO(), true)
+}

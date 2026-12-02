@@ -200,3 +200,24 @@ func TestRegisterInstanceIsTemporary(t *testing.T) {
 		t.Fatal("the backend instance must survive its own refresh")
 	}
 }
+
+// TestNilPoolAccessors: GetPool() returns nil before InitPool, and the pool
+// methods disagreed about it: GetService survived a nil receiver while
+// GetInstance, UnregisterInstance and GetInstances dereferenced it.
+func TestNilPoolAccessors(t *testing.T) {
+	var p *Pool
+
+	if got := p.GetService("svc"); got != nil {
+		t.Fatalf("nil pool GetService = %+v", got)
+	}
+
+	if got := p.GetInstance("svc", uuid.Nil); got != nil {
+		t.Fatalf("nil pool GetInstance = %+v", got)
+	}
+
+	if got := p.GetInstances("svc"); got != nil {
+		t.Fatalf("nil pool GetInstances = %+v", got)
+	}
+
+	p.UnregisterInstance("svc", uuid.Nil) // must not panic
+}

@@ -122,7 +122,7 @@ timing 类字段 0 填默认、负值 abort，NATS 的 `max_reconnects: -1` 例�
 
 ## 安装
 
-要求 Go 1.26.9 及以上。
+要求 Go 1.26.10 及以上（脚手架项目固定为 `go 1.27.0`）。
 
 ```bash
 go install github.com/go-sicky/sicky/cmd/sicky@latest
@@ -340,6 +340,10 @@ flags、以及显式绑定的 38 个敏感键（`manager.auth_token`、`tracer.d
 `tracer.timeout<0→0`、`sample_rate∉[0,1]→1.0`、`manager.shutdown/read/write/idle<=0→默认值`、未知 `log_level` 警告（按 info 跑）。
 
 ### 完整配置示例（按实际字段）
+
+> 下面的注释只是文档说明，不是 JSON：viper 的 `json` 解析器不接受 `//`，使用前请删除。
+> 每个 infra/registry/broker 块都是**出现即启用**：整段复制会启动所有组件，并在占位 DSN 上启动失败。
+> 只保留实际运行的组件块。
 
 ```json
 {
@@ -690,7 +694,7 @@ _ = infra.GetBun().NewSelect().Model(&users).Scan(ctx)
 // Ristretto（缓存）
 cache := infra.GetRistretto()
 cache.Set("token:123", userData, 1)
-val, _ = cache.Get("token:123")
+cached, ok := cache.Get("token:123")
 
 // Badger（KV）
 _ = infra.GetBadger().Update(func(txn *badger.Txn) error {
@@ -852,7 +856,7 @@ sicky help        # 另有：sicky serve -h、sicky new -h
 ```
 
 `new` 缺省进交互式提问（standard/mcp/interactive + gRPC/Fiber/net/http/Proto 追问）。
-`new --type standard` 现在会生成 app/auth/HTTP 分层（`handler/auth.http.go`、`service/auth.go`、`app/`）。
+`new --type standard --http` 才会生成 app/auth/HTTP 分层（`handler/auth.http.go`、`service/auth.go`、`app/`）；只选 Fiber 时没有这一层，`--no-auth` 会去掉 auth 示例。
 
 `generate` 共 16 个 schematic，全部经 `generateRun` 分发（`cli/generate.go:60-98`）：
 `handler`（`--type fiber|http`）、`model`（见上）、`tool`、`resource`、`prompt`、`doc`、
@@ -876,7 +880,7 @@ sicky help        # 另有：sicky serve -h、sicky new -h
 | `runner` | Runner 接口 + Static goroutine 池 |
 | `logger` | 结构化日志（slog 底）+ gRPC 适配器（`logger/fiber.go` 已在 v3 迁移中删除，Fiber 侧走 `server/fiber` 内建链路） |
 | `metrics` | Prometheus 8 族（server/client/broker/job/runner/registry/infra/manager）40+ 个指标（23 counter + 9 histogram + 8 gauge）+ 3 个 collector（`build_info`、`go_collector`、`process_collector`）；client 指标只在真实 RPC 入口计数（gRPC `Invoke`/`NewStream` 的 `sicky_client_stream_open_total`、HTTP `Do`），`Call()` 是占位实现（返回 `client.ErrClientNotImplemented`，不打指标） |
-| `utils` | `metadata`、`net`（IP 解析/`Net2fd`/`Advertise`）、`http` envelope（含 `Pagination`）、`debug`、`misc`、`backoff`（`NewBackoff` capped 指数+jitter + `NewLogSampler` 限频）、`errors`（错误码注册表 + `CodedError` + 泛型 `EnvelopeT[T]`） |
+| `utils` | `metadata`、`net`（IP 解析/`Net2fd`/`Advertise`）、`http` envelope（含 `Pagination`）、`debug`、`misc`、`backoff`（`NewBackoff` capped 指数+jitter + `NewLogSampler` 限频）、`errors`（错误码注册表 + `CodedError` + 泛型 `EnvelopeT[T]`）、`dsn`/`redact`（`RedactDSN`）、`wait`、`duration`、`closedconn` |
 | `internal` | 内部请求 `Context`（ID、AppName、Version、Branch、Metadata、StartTime、broker/registry/tracer/logger 载体） |
 | `cli` | CLI 分发 —— 11 个命令全部注册并有实现：`serve/mcp/run/doctor/info/config/proto/new/generate/version/help`（`cli/sicky.go:51 Run()`） |
 | `cmd` | 二进制入口（`cmd/sicky/main.go`，仅 `os.Exit(cli.Run())`） |

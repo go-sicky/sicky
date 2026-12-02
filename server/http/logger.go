@@ -83,13 +83,13 @@ func NewAccessLoggerMiddleware(config ...AccessLoggerMiddlewareConfig) bunrouter
 
 	if cfg.Next == nil {
 		cfg.Next = func(c context.Context) bool {
-			return true
+			return false
 		}
 	}
 
 	return func(next bunrouter.HandlerFunc) bunrouter.HandlerFunc {
 		return func(w http.ResponseWriter, r bunrouter.Request) error {
-			if !cfg.Next(r.Context()) {
+			if cfg.Next(r.Context()) {
 				return next(w, r)
 			}
 

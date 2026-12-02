@@ -159,3 +159,48 @@ func TestHealthProbeReflectsStateChange(t *testing.T) {
 		t.Fatalf("a checker that just started failing must degrade the very next probe, got %d", rec.Code)
 	}
 }
+
+// TestBusinessChecksSurviveAnExpiredProbeContext: business checkers used to
+// reuse the infra fan-out's 2s context. One slow backend exhausted it, and
+// every checker then failed instantly without running, so /ready reported
+// 503 for an application that was never measured.
+func TestBusinessChecksSurviveAnExpiredProbeContext(t *testing.T) {
+	m := NewManager(nil, "app", "v1")
+
+	var ran atomic.Bool
+	RegisterHealthChecker("biz-budget", func(context.Context) error {
+		ran.Store(true)
+
+		return nil
+	})
+
+	defer UnregisterHealthChecker("biz-budget")
+
+	// The infra phase's budget is already gone (a slow ping).
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	components := m.probeComponents(ctx)
+
+	var found bool
+
+	for _, c := range components {
+		if c.Name != "biz-budget" {
+			continue
+		}
+
+		found = true
+
+		if c.Status != statusHealthy {
+			t.Fatalf("business check = %q/%q, want healthy: it never got a chance to run", c.Status, c.Error)
+		}
+	}
+
+	if !found {
+		t.Fatal("business checker missing from the component list")
+	}
+
+	if !ran.Load() {
+		t.Fatal("business checker did not run: it inherited the exhausted infra budget")
+	}
+}

@@ -8,11 +8,13 @@
 package websocket
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/go-sicky/sicky/server"
+	"github.com/go-sicky/sicky/utils"
 )
 
 // Stop is not instantaneous: it flips running=false, then drains for up to
@@ -67,9 +69,12 @@ func TestStartDuringStopDrainIsRefused(t *testing.T) {
 	// return and a refusal bug would surface as a test timeout.
 	close(release)
 
-	if started != nil {
-		t.Errorf("Start during the drain returned %v; it must refuse rather than "+
-			"start a second listener inside the drain it is racing", started)
+	// Refusal is a non-nil error. Returning nil while starting nothing is
+	// not a refusal: the caller believes it is serving and registers the
+	// instance.
+	if !errors.Is(started, utils.ErrStopTimeout) {
+		t.Errorf("Start during the drain returned %v, want ErrStopTimeout; it must refuse "+
+			"rather than start a second listener inside the drain it is racing", started)
 	}
 
 	if srv.Running() {

@@ -142,7 +142,10 @@ func (s *LogSampler) Allow() (allow bool, suppressed int64) {
 	if now.Sub(s.start) >= s.window {
 		s.start = now
 		s.count = 0
-		s.suppressed = 0
+		// suppressed survives the rollover: it counts logs dropped since the
+		// last emitted one. Clearing it here made the field permanently
+		// zero, because the first allowed call always coincides with the
+		// rollover that had just zeroed it.
 	}
 
 	if s.count < s.max {

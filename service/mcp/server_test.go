@@ -2,9 +2,12 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-sicky/sicky/service/mcp/protocol"
 )
@@ -125,5 +128,142 @@ func TestHandlerErrorsAreMasked(t *testing.T) {
 		if resp.Error.Message != "internal error" {
 			t.Errorf("%s message = %q, want the generic text", call, resp.Error.Message)
 		}
+	}
+}
+
+// panicHandler panics inside CallTool. Before the fix the recover in
+// safelyHandleMessage logged and returned, so the request id was never
+// answered and the client waited forever.
+type panicHandler struct{}
+
+func (panicHandler) Name() string        { return "panicking" }
+func (panicHandler) Description() string { return "test handler" }
+
+func (panicHandler) Tools() []protocol.Tool {
+	return []protocol.Tool{{Name: "panic", Description: "always panics"}}
+}
+
+func (panicHandler) CallTool(string, map[string]any) (*protocol.ToolsCallResult, error) {
+	panic("boom")
+}
+
+func (panicHandler) Resources() []protocol.Resource { return nil }
+
+func (panicHandler) ReadResource(string) (*protocol.ResourcesReadResult, error) { return nil, nil }
+
+func (panicHandler) Prompts() []protocol.Prompt { return nil }
+
+func (panicHandler) GetPrompt(string, map[string]string) (*protocol.PromptsGetResult, error) {
+	return nil, nil
+}
+
+// captureTransport records what the server writes. read blocks until stop
+// is closed, modeling a transport with no traffic.
+type captureTransport struct {
+	writes  chan []byte
+	stop    chan struct{}
+	started chan struct{}
+}
+
+func newCaptureTransport() *captureTransport {
+	return &captureTransport{
+		writes:  make(chan []byte, 8),
+		stop:    make(chan struct{}),
+		started: make(chan struct{}),
+	}
+}
+
+func (c *captureTransport) Start() error {
+	close(c.started)
+
+	return nil
+}
+
+func (c *captureTransport) Stop() error {
+	select {
+	case <-c.stop:
+	default:
+		close(c.stop)
+	}
+
+	return nil
+}
+
+func (c *captureTransport) Read() ([]byte, error) {
+	<-c.stop
+
+	return nil, io.EOF
+}
+
+func (c *captureTransport) Write(data []byte) error {
+	c.writes <- data
+
+	return nil
+}
+
+// TestPanicAnswersTheRequest: a panicking tool must produce exactly one
+// internal-error frame carrying the request id.
+func TestPanicAnswersTheRequest(t *testing.T) {
+	s := newTestServer()
+	s.Handle(panicHandler{})
+	trans := newCaptureTransport()
+	s.transport = trans
+
+	// Open the handshake gate directly: this test is about the panic path,
+	// not about initialize.
+	s.mu.Lock()
+	s.initialized = true
+	s.mu.Unlock()
+
+	s.safelyHandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"panic","arguments":{}}}`))
+
+	select {
+	case raw := <-trans.writes:
+		var parsed protocol.Response
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("parse response %s: %v", raw, err)
+		}
+
+		if parsed.ID == nil || parsed.ID.String() != "7" {
+			t.Fatalf("response id = %v, want 7 (raw %s)", parsed.ID, raw)
+		}
+
+		if parsed.Error == nil || parsed.Error.Code != protocol.ErrCodeInternalError {
+			t.Fatalf("response = %+v, want an internal error", parsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a panicking handler produced no response")
+	}
+}
+
+// TestServeStopsOnContextCancel: Read blocks, so the old ctx.Done() poll
+// before it never observed cancellation and Serve never returned.
+func TestServeStopsOnContextCancel(t *testing.T) {
+	s := newTestServer()
+	trans := newCaptureTransport()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+
+	go func() {
+		done <- s.Serve(ctx, trans)
+	}()
+
+	// Give Serve time to reach the blocking Read.
+	select {
+	case <-trans.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve never started the transport")
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Serve returned %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after context cancellation")
 	}
 }

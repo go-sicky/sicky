@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -40,6 +41,17 @@ func TestHTTPStartStopRestart(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
+
+	// Running() being true is not proof of service: the reused
+	// *http.Server returned ErrServerClosed forever, so the port refused
+	// every connection while the test passed. A real request is the
+	// assertion.
+	resp, err := http.Get("http://" + srv.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("request after restart: %v", err)
+	}
+
+	_ = resp.Body.Close()
 
 	if err := srv.Stop(); err != nil {
 		t.Fatalf("stop after restart: %v", err)

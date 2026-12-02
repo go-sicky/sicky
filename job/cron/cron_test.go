@@ -155,3 +155,74 @@ func TestStopTimesOutOnBlockedShutdown(t *testing.T) {
 		t.Fatalf("final stop: %v", err)
 	}
 }
+
+// TestStartReportsInvalidExpression: registration failure was logged and
+// swallowed, so Start returned nil for a job that would never fire while
+// the service was registered as healthy.
+func TestStartReportsInvalidExpression(t *testing.T) {
+	j := New(&job.Options{ID: uuid.New(), Name: "cron-invalid-expr"}, &Config{})
+
+	task := &Task{
+		ID:         uuid.New(),
+		Expression: "not a cron expression",
+		Handler:    func() error { return nil },
+	}
+	if err := j.Add(task); err != nil {
+		// Add may reject it when the scheduler is running; it is not here.
+		t.Fatalf("Add: %v", err)
+	}
+
+	if err := j.Start(); err == nil {
+		_ = j.Stop()
+
+		t.Fatal("Start succeeded with an invalid cron expression; the task can never fire")
+	}
+
+	j.Lock()
+	running := j.running
+	j.Unlock()
+
+	if running {
+		t.Fatal("a failed Start left the job running")
+	}
+
+	// The failed task must not poison a later Add/Start pair.
+	j.Lock()
+	j.tasks = nil
+	j.Unlock()
+	if err := j.Start(); err != nil {
+		t.Fatalf("Start after removing the invalid task: %v", err)
+	}
+
+	if err := j.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// TestAddRunningRejectsInvalidExpression: the task used to be appended
+// before registration, so a failed Add left it to run (or duplicate) on the
+// next Start.
+func TestAddRunningRejectsInvalidExpression(t *testing.T) {
+	j := New(&job.Options{ID: uuid.New(), Name: "cron-add-invalid"}, &Config{})
+	if err := j.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	defer func() { _ = j.Stop() }()
+
+	err := j.Add(&Task{
+		Expression: "definitely not cron",
+		Handler:    func() error { return nil },
+	})
+	if err == nil {
+		t.Fatal("Add accepted an invalid expression")
+	}
+
+	j.Lock()
+	tasks := len(j.tasks)
+	j.Unlock()
+
+	if tasks != 0 {
+		t.Fatalf("failed Add retained %d task(s)", tasks)
+	}
+}

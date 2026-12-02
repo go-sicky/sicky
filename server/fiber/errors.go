@@ -114,10 +114,17 @@ func NewErrorHandler() fiber.ErrorHandler {
 // and keeps the panic value plus the stack on the server side.
 //
 // fiber's default handler returns the panic value as the error, which
-// DefaultErrorHandler then ships to the client.
-func NewPanicHandler(l logger.GeneralLogger) func(c fiber.Ctx, r any) error {
+// DefaultErrorHandler then ships to the client. The optional server name
+// labels the panic metric; it defaults to "fiber", and server/websocket
+// passes its own so the two stacks do not share a series.
+func NewPanicHandler(l logger.GeneralLogger, server ...string) func(c fiber.Ctx, r any) error {
+	name := "fiber"
+	if len(server) > 0 && server[0] != "" {
+		name = server[0]
+	}
+
 	return func(c fiber.Ctx, r any) error {
-		metrics.ServerPanicsTotal.WithLabelValues("fiber", metrics.NormalizeHTTPMethod(c.Method())).Inc()
+		metrics.ServerPanicsTotal.WithLabelValues(name, metrics.NormalizeHTTPMethod(c.Method())).Inc()
 
 		if l != nil {
 			l.ErrorContext(c.Context(),

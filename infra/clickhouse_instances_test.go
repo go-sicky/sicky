@@ -202,3 +202,34 @@ func TestInitClickHouseFailFast(t *testing.T) {
  * vim600: sw=4 ts=4 fdm=marker
  * vim<600: sw=4 ts=4
  */
+
+// TestClickHouseDSNInvalidDoesNotPanic: go-clickhouse's WithDSN panics on a
+// DSN it cannot parse, so a scheme-less DSN or a password containing a bare
+// '%' crashed the process from a config value.
+func TestClickHouseDSNInvalidDoesNotPanic(t *testing.T) {
+	for _, dsn := range []string{
+		"localhost:9000",
+		"mysql://user:pass@host:9000/db",
+		"clickhouse://user:pa%ss@host:9000/db",
+	} {
+		cfg := &ClickHouseConfig{DSN: dsn}
+
+		if err := cfg.Validate(); !errors.Is(err, ErrClickHouseDSNInvalid) {
+			t.Errorf("Validate(%q) = %v, want ErrClickHouseDSNInvalid", dsn, err)
+		}
+
+		// Defense in depth: even if validation is bypassed, init must return
+		// an error rather than panic.
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					t.Errorf("InitClickHouse(%q) panicked: %v", dsn, rec)
+				}
+			}()
+
+			if _, err := newClickHouseClient(cfg); !errors.Is(err, ErrClickHouseDSNInvalid) {
+				t.Errorf("newClickHouseClient(%q) = %v, want ErrClickHouseDSNInvalid", dsn, err)
+			}
+		}()
+	}
+}

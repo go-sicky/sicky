@@ -53,6 +53,11 @@ var (
 	ErrBrokerNotConnected = errors.New("broker not connected")
 	// ErrNilMessage is a shared nsq value.
 	ErrNilMessage = errors.New("nil message")
+	// ErrTopicAlreadySubscribed reports a second subscription to a topic.
+	// It matches the nats and jetstream contracts: returning nil while
+	// keeping the old handler made a replacement look installed when it
+	// had been discarded.
+	ErrTopicAlreadySubscribed = errors.New("topic already subscribed")
 )
 
 // NSQ is an nsq component.
@@ -241,7 +246,10 @@ func (brk *NSQ) Disconnect() error {
 	subs := maps.Clone(brk.subscriptions)
 	brk.mu.Unlock()
 	for topic := range subs {
-		if err := brk.Unsubscribe(topic); err != nil {
+		// forget=false: Disconnect drops the consumers but keeps the
+		// desired-state list so the next Connect replays them. The public
+		// Unsubscribe (forget=true) is what removes a topic for good.
+		if err := brk.unsubscribe(topic, false); err != nil {
 			unsubErr = errors.Join(unsubErr, fmt.Errorf("nsq broker unsubscribe (topic %s): %w", topic, err))
 		}
 	}
@@ -339,7 +347,7 @@ func (brk *NSQ) Subscribe(topic string, h broker.Handler) error {
 			"channel", brk.config.Channel,
 		)
 
-		return nil
+		return ErrTopicAlreadySubscribed
 	}
 
 	brk.pending[topic] = struct{}{}
@@ -431,7 +439,18 @@ func (brk *NSQ) Subscribe(topic string, h broker.Handler) error {
 }
 
 // Unsubscribe removes a subscription.
+//
+// It forgets the topic as well: the handler is dropped from the replay list
+// Connect iterates, otherwise the next reconnect would resubscribe it and
+// retain the closure (and whatever it captures) for the process lifetime.
+// Disconnect wants the opposite and calls unsubscribe(topic, false).
 func (brk *NSQ) Unsubscribe(topic string) error {
+	return brk.unsubscribe(topic, true)
+}
+
+// unsubscribe tears down the live consumer, optionally forgetting the
+// desired state as well.
+func (brk *NSQ) unsubscribe(topic string, forget bool) error {
 	// Take the consumer out under the lock, then stop it outside: Stop
 	// performs network teardown, and holding the write lock across it stalls
 	// every in-flight message handler and every Publish for that duration.
@@ -441,12 +460,11 @@ func (brk *NSQ) Unsubscribe(topic string) error {
 	consumer := brk.subscriptions[topic]
 	delete(brk.subscriptions, topic)
 	delete(brk.pending, topic)
-	// handlers is the replay list Connect iterates, so leaving the entry
-	// behind would resubscribe this topic on the next reconnect and retain
-	// the handler closure (and whatever it captures) for the process
-	// lifetime. Unsubscribe must forget the desired state, not just the
-	// live subscription.
-	delete(brk.handlers, topic)
+
+	if forget {
+		delete(brk.handlers, topic)
+	}
+
 	brk.mu.Unlock()
 
 	if consumer != nil {

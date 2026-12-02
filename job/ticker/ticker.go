@@ -252,13 +252,15 @@ func (job *Ticker) Stop() error {
 	close(job.done)
 	job.ticker.Stop()
 	job.running = false
+	// Set under the lock Start checks: storing it after Unlock let a Start
+	// rebuild the ticker and loop that this Stop then waited for.
+	job.draining.Store(true)
 	metrics.JobRunning.WithLabelValues("ticker").Set(0)
 	job.Unlock()
 
 	// Wait for the loop goroutine so Start-Stop-Start cannot double-run.
 	// Bounded: a handler that never returns must not wedge shutdown, and
 	// Start stays refused until the loop actually exits.
-	job.draining.Store(true)
 	if !utils.WaitGroupTimeout(&job.wg, utils.StopTimeout, func() { job.draining.Store(false) }) {
 		job.options.Logger.WarnContext(
 			job.ctx,

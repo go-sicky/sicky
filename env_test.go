@@ -98,3 +98,24 @@ func TestBindSensitiveEnvResolvesRegistryPassword(t *testing.T) {
 		t.Errorf("registry.redis.addr = %q, want %q: the env binding must not clobber file-backed keys", got, "127.0.0.1:6379")
 	}
 }
+
+// TestBindSensitiveEnvHonoursPrefix: Init sets the viper prefix from
+// Options.EnvPrefix, but the sensitive-key bindings were installed with the
+// hardcoded SICKY_ names, so a MYAPP_* credential was ignored by every path
+// that reads through Viper() (ConfigUnmarshal re-bound correctly, hiding
+// it).
+func TestBindSensitiveEnvHonoursPrefix(t *testing.T) {
+	t.Setenv("SICKY_MANAGER_AUTH_TOKEN", "wrong")
+	t.Setenv("MYAPP_MANAGER_AUTH_TOKEN", "right")
+
+	v := viper.New()
+	v.SetEnvPrefix("MYAPP")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+
+	bindSensitiveEnv(v, "MYAPP")
+
+	if got := v.GetString("manager.auth_token"); got != "right" {
+		t.Fatalf("manager.auth_token = %q, want %q", got, "right")
+	}
+}

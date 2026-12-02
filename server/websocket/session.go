@@ -206,9 +206,15 @@ func (s *Session) SetKey(key string) {
 
 /* {{{ [Pool]. */
 var (
-	// SessionPool is the package-wide session pool singleton.
+	// SessionPool is a legacy alias for the first pool created in this
+	// process. It no longer feeds any server: a WebsocketServer owns its
+	// pool, so a second server cannot share sessions, MaxSessions counts
+	// or reaper timings with the first.
+	//
+	// Deprecated: each server owns its own pool; this alias is not consulted
+	// by any server.
 	SessionPool *Pool
-	// poolMu serializes SessionPool initialization across concurrent New calls.
+	// poolMu serializes the legacy SessionPool initialization.
 	poolMu sync.Mutex
 )
 
@@ -241,9 +247,11 @@ func NewPool(ping, idle int) *Pool {
 	// 	return nil
 	// })
 
+	poolMu.Lock()
 	if SessionPool == nil {
 		SessionPool = p
 	}
+	poolMu.Unlock()
 
 	return p
 }

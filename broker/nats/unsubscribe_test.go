@@ -73,3 +73,31 @@ func TestUnsubscribeForgetsReplayState(t *testing.T) {
 		t.Fatal("Unsubscribe dropped an unrelated replay entry")
 	}
 }
+
+// TestDisconnectKeepsReplayState: the mirror of the test above. Disconnect
+// tears down live subscriptions but must not forget the desired state, or a
+// reconnect subscribes to nothing.
+func TestDisconnectKeepsReplayState(t *testing.T) {
+	brk := New(&broker.Options{Name: "nats-disconnect-replay-test"}, &Config{})
+	if brk == nil {
+		t.Fatal("New returned nil (config rejected)")
+	}
+
+	const topic = "orders.created"
+
+	brk.mu.Lock()
+	brk.handlers[topic] = func(*broker.Message) error { return nil }
+	brk.mu.Unlock()
+
+	if err := brk.unsubscribe(topic, false); err != nil {
+		t.Fatalf("unsubscribe(forget=false): %v", err)
+	}
+
+	brk.mu.RLock()
+	_, kept := brk.handlers[topic]
+	brk.mu.RUnlock()
+
+	if !kept {
+		t.Fatal("Disconnect dropped the replay entry: the next Connect would subscribe to nothing")
+	}
+}

@@ -348,6 +348,12 @@ func (srv *FiberServer) Start() error {
 	stopping := srv.stopping
 	srv.RUnlock()
 	if running || stopping {
+		if stopping {
+			// A Stop is still draining; reporting success here would
+			// advertise a listener nothing serves.
+			return utils.ErrStopTimeout
+		}
+
 		// running
 		return nil
 	}
@@ -359,7 +365,12 @@ func (srv *FiberServer) Start() error {
 	srv.Lock()
 
 	if srv.running || srv.stopping {
+		stopping := srv.stopping
 		srv.Unlock()
+
+		if stopping {
+			return utils.ErrStopTimeout
+		}
 
 		// running
 		return nil

@@ -37,8 +37,10 @@ the route template. `Call()`-less protocols (TCP/UDP/WS) use
 | `sicky_client_errors_total` | `client,method,reason` |
 | `sicky_client_stream_open_total` | `client,method,result` |
 
-`Call()` placeholders only bump `{method="noop"}`. Real counts: gRPC
-`Invoke` + stream opens, HTTP `Do`. TCP/UDP/WS clients have no transport yet.
+Every `Call()` returns `client.ErrClientNotImplemented` and bumps no
+metric. Real counts come from gRPC `Invoke` + stream opens and HTTP `Do`.
+The TCP/UDP clients dial real connections but expose no instrumented RPC
+surface; `client/websocket` is still a stub.
 
 ## Broker (nats / jetstream / nsq)
 
@@ -104,11 +106,14 @@ exported for this). `uri/url/dsn` must NEVER enter labels.
 
 | Metric | Labels |
 |---|---|
-| `sicky_manager_health_check_duration_seconds` | `component` (10 infra + business checkers) |
+| `sicky_manager_health_check_duration_seconds` | `component` (6 probed infra components + named instances + business checkers) |
 | `sicky_config_reloads_total` | `result` (SIGHUP wrappers) |
 | `sicky_service_starts_total` | `service,result` |
 
-Plus the standard `build_info`, `go_*`, `process_*` collectors.
+Plus the standard `build_info`, `go_*`, `process_*` collectors and the two
+label-cardinality guards: `sicky_metric_label_sets_dropped_total` and
+`sicky_metric_label_sets_dropped_duration_seconds` (a non-zero value means a
+normalizer was bypassed or the per-metric pair cache overflowed).
 
 ## Legacy mapping (removed)
 

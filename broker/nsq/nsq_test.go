@@ -173,8 +173,10 @@ func TestSubscribeConcurrentCreatesOneConsumer(t *testing.T) {
 	}
 }
 
-// TestSubscribeDeduplicatesSequentially: after a successful subscribe the
-// next call must be a no-op, not a second dial.
+// TestSubscribeDeduplicatesSequentially: a second subscribe is refused
+// without a second dial. Returning nil (while silently keeping the old
+// handler) made a replacement look installed when it had been discarded;
+// nats and jetstream already report ErrTopicAlreadySubscribed.
 func TestSubscribeDeduplicatesSequentially(t *testing.T) {
 	addr, stop := startFakeNSQD(t)
 	defer stop()
@@ -197,8 +199,8 @@ func TestSubscribeDeduplicatesSequentially(t *testing.T) {
 		t.Fatalf("first subscribe: %v", err)
 	}
 
-	if err := brk.Subscribe("topic-once", nil); err != nil {
-		t.Fatalf("second subscribe: %v", err)
+	if err := brk.Subscribe("topic-once", nil); !errors.Is(err, ErrTopicAlreadySubscribed) {
+		t.Fatalf("second subscribe = %v, want ErrTopicAlreadySubscribed", err)
 	}
 
 	if created != 1 {

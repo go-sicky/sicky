@@ -1,6 +1,6 @@
 # go-sicky Deadcode Baseline Report
 
-> Generated: 2026-09-05. Policy: report + gate, no deletion.
+> Generated: 2026-09-05; re-verified 2026-12-02 (stale ranges for `client/http`, `client/websocket` and `manager.go` corrected). Policy: report + gate, no deletion.
 > `P0` = confirmed dead but deliberately kept. `P1` = defensive/unreachable-via-orchestrator.
 > `P2` = reserved placeholders / compat shims. CLI orphans listed here were
 > **wired back in** (see §4) and are no longer dead.
@@ -10,8 +10,7 @@
 | Location | Size | Reason to keep |
 |---|---|---|
 | `registry/mdns/mdns.go:33-239`, `registry/mdns/config.go:33-49` | 224 lines | Deprecated by decision; comments kept, no `zeroconf` dep will be added |
-| `registry/consul/watcher.go:63-127` `HybridHandler` | 64 lines | Superseded by `Load()+PurgePool` at `:129`; safe-delete candidate if policy changes |
-| `client/http/http.go:80-103`, `client/websocket/websocket.go:78-99` | 24+22 lines | Legacy functional-options comments; safe-delete candidate |
+| `registry/consul/watcher.go:69-121` (commented switch block inside the live `HybridHandler`) | ~50 lines | Superseded by `rg.Load()` in the same closure; the assignment at `:68` and the `Load()` call at `:128` are live — do NOT delete the function |
 | `server/grpc/tracer.go:123-125` | 3 lines | Superseded by `metadata.Join` at `:128`; safe-delete candidate |
 | `server/grpc/metadata.go:40-52` `NewMetadataInterceptor` | 13 lines | Placeholder for future baggage propagation; 0 callers by design, now marked `Deprecated: do not mount` |
 | ~~`tracer/fiber.go:79-122`, `logger/fiber.go:106-191` `NewFiberMiddleware` x2~~ | deleted 2026-09-06 | Removed in the Fiber v3 migration (zero importers); `server/fiber`'s built-in chain is the sole owner of the series |
@@ -35,7 +34,7 @@
 - `cli/generate_extra.go:24 firstPositional` — reserved extension point, `//lint:ignore U1000`.
 - `Deprecated:` aliases: `infra GetClickhouse/GetNats/ClearClickhouse`, `infra/clickhouse.go ErrClickhouseDSNEmpty/ClickhouseConfig/InitClickhouse`, `infra/nats.go Nats*`, `sicky.go TickerHander/ErrNatsBrokerNil/ErrNsqBrokerNil/ErrJetstreamBrokerNil`, `broker/message.go MsgJson/MsgMsgpack`, `broker/jetstream MaxConsummers`, `Jetstream/JetStream`, `Nsq/NSQ`, `Mcp/MCP` type aliases, `server/http TLSKeyPem tls_key_pem_deprecated`, `server/grpc DisableReflection`, `tracer/uptrace SampleRate`.
 - Scaffold `not implemented` gotmpl stubs (`tool.go`, `resource.go`, `handler.go`) — fail loudly by design.
-- `manager.go:633-646` health switch has no `default` and fast-paths only 6 infra names — confirmed by-design 2026-09-05, no change: `badger/ristretto/mqtt/nats` use `local` callbacks (`manager.go:605-620`), never the `ping` path the switch guards. No asymmetry.
+- `manager.go` health probes no longer use a switch: `probeComponents` iterates a `defs` slice with `ping`/`local` function fields, and the four local-only components (`badger/ristretto/mqtt/nats`) report through their `local` callback. No dead branch remains.
 
 ## Gate whitelist (mirrors `.golangci.yml`)
 

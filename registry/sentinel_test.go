@@ -17,6 +17,7 @@ type fakeRegistry struct {
 	instances []*Instance
 	loadErr   error
 	loadHits  int
+	stopHits  int
 }
 
 func (f *fakeRegistry) Context() context.Context { return context.Background() }
@@ -29,7 +30,7 @@ func (f *fakeRegistry) Register(ins *Instance) error    { return nil }
 func (f *fakeRegistry) Deregister(id uuid.UUID) error   { return nil }
 func (f *fakeRegistry) CheckInstance(id uuid.UUID) bool { return false }
 func (f *fakeRegistry) Watch() error                    { return nil }
-func (f *fakeRegistry) Stop() error                     { return nil }
+func (f *fakeRegistry) Stop() error                     { f.stopHits++; return nil }
 
 func (f *fakeRegistry) Load() ([]*Instance, error) {
 	f.loadHits++
@@ -99,5 +100,31 @@ func TestLoadPropagatesBackendError(t *testing.T) {
 
 	if _, err := Load(); !errors.Is(err, boom) {
 		t.Fatalf("Load with a failing backend: %v, want %v", err, boom)
+	}
+}
+
+// TestStopStopsEveryInstance: Stop used to stop only the default registry,
+// so a second configured backend kept its client pool (and, for consul, its
+// watch plan) alive for the life of the process while Clear dropped the only
+// reference to it.
+func TestStopStopsEveryInstance(t *testing.T) {
+	Clear()
+	defer Clear()
+
+	first := &fakeRegistry{id: uuid.New()}
+	second := &fakeRegistry{id: uuid.New()}
+
+	Set(first, second)
+
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	if first.stopHits != 1 {
+		t.Errorf("default registry stop hits = %d, want 1", first.stopHits)
+	}
+
+	if second.stopHits != 1 {
+		t.Errorf("non-default registry stop hits = %d, want 1 (its client leaked)", second.stopHits)
 	}
 }

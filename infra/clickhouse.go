@@ -34,6 +34,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -60,6 +61,12 @@ type ClickHouseConfig struct {
 // "enable clickhouse", and an empty DSN would otherwise fail late after a
 // 5s ping timeout.
 var ErrClickHouseDSNEmpty = errors.New("infra: clickhouse dsn is empty")
+
+// ErrClickHouseDSNInvalid rejects a DSN the driver cannot parse. go-clickhouse
+// panics from WithDSN on a scheme-less or malformed DSN (a password with a
+// bare '%' does it), and nothing in the init path recovers: a config typo
+// killed the process instead of failing startup.
+var ErrClickHouseDSNInvalid = errors.New("infra: clickhouse dsn is not a valid ch:// URL")
 
 // Deprecated: use ErrClickHouseDSNEmpty.
 var ErrClickhouseDSNEmpty = ErrClickHouseDSNEmpty
@@ -281,8 +288,19 @@ func initClickHouse(cfg *ClickHouseConfig) (*ch.DB, error) {
 
 // newClickHouseClient connects and pings one handle. It touches no
 // package-level state, so a build that fails leaves nothing registered.
-func newClickHouseClient(cfg *ClickHouseConfig) (*ch.DB, error) {
-	db := ch.Connect(ch.WithDSN(cfg.DSN))
+func newClickHouseClient(cfg *ClickHouseConfig) (db *ch.DB, err error) {
+	// Validate() rejects everything the driver's panic-prone WithDSN cannot
+	// parse, but this is the last line of defense: a panic here would take
+	// the whole process down from a configuration value, and the library
+	// contract is that startup failures are returned.
+	defer func() {
+		if rec := recover(); rec != nil {
+			db = nil
+			err = fmt.Errorf("%w: %v", ErrClickHouseDSNInvalid, rec)
+		}
+	}()
+
+	db = ch.Connect(ch.WithDSN(cfg.DSN))
 
 	// Ping to verify connection
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultInitTimeoutSec*time.Second)
@@ -380,7 +398,17 @@ func (c *ClickHouseConfig) validateIdentity() error {
 		return ErrClickHouseDSNEmpty
 	}
 
-	return nil
+	u, err := url.Parse(c.DSN)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrClickHouseDSNInvalid, err.Error())
+	}
+
+	switch u.Scheme {
+	case "ch", "clickhouse":
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown scheme %q", ErrClickHouseDSNInvalid, u.Scheme)
+	}
 }
 
 func (c *ClickHouseConfig) validateBase() error {

@@ -36,34 +36,63 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"unsafe"
 )
 
 // PrintContextInternals is a debugging helper.
+//
+// It accepts a pointer or a value at any depth: the recursion descends into
+// an Options.Context field, whose dynamic type is a value (context.Background
+// returns a non-pointer backgroundCtx), so requiring a pointer panicked on
+// exactly the input this function exists to dump.
 func PrintContextInternals(ctx any, inner bool) {
-	contextValues := reflect.ValueOf(ctx).Elem()
-	contextKeys := reflect.TypeOf(ctx).Elem()
-	if !inner {
-		fmt.Printf("\nFields for %s.%s\n", contextKeys.PkgPath(), contextKeys.Name())
+	if ctx == nil {
+		fmt.Println("context is nil")
+
+		return
 	}
 
-	if contextKeys.Kind() == reflect.Struct {
-		for i := range contextValues.NumField() {
-			reflectValue := contextValues.Field(i)
-			//nolint:gosec // G103: deliberate unsafe introspection in a debug-only printer; never on a hot path
-			reflectValue = reflect.NewAt(reflectValue.Type(), unsafe.Pointer(reflectValue.UnsafeAddr())).Elem()
+	value := reflect.ValueOf(ctx)
 
-			reflectField := contextKeys.Field(i)
+	for value.Kind() == reflect.Pointer || value.Kind() == reflect.Interface {
+		if value.IsNil() {
+			fmt.Println("context is nil")
 
-			if reflectField.Name == "Context" {
-				PrintContextInternals(reflectValue.Interface(), true)
-			} else {
-				fmt.Printf("field name: %+v\n", reflectField.Name)
-				fmt.Printf("value: %+v\n", reflectValue.Interface())
-			}
+			return
 		}
-	} else {
-		fmt.Printf("context is empty (int)\n")
+
+		value = value.Elem()
+	}
+
+	typ := value.Type()
+	if typ.Kind() != reflect.Struct {
+		fmt.Printf("context is %s\n", typ)
+
+		return
+	}
+
+	if !inner {
+		fmt.Printf("\nFields for %s.%s\n", typ.PkgPath(), typ.Name())
+	}
+
+	for i := range value.NumField() {
+		field := value.Field(i)
+		fieldType := typ.Field(i)
+
+		if fieldType.Name == "Context" && field.CanInterface() {
+			PrintContextInternals(field.Interface(), true)
+
+			continue
+		}
+
+		fmt.Printf("field name: %+v\n", fieldType.Name)
+
+		if field.CanInterface() {
+			fmt.Printf("value: %+v\n", field.Interface())
+		} else {
+			// Unexported internals cannot be read through reflection
+			// without unsafe; name them rather than panic.
+			fmt.Printf("value: <unexported>\n")
+		}
 	}
 }
 

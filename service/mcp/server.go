@@ -99,23 +99,39 @@ func (s *MCPServer) Serve(ctx context.Context, transport protocol.Transport) err
 		}
 	}()
 
+	// Canceling ctx must reach the transport. Read blocks (a channel for
+	// the HTTP transport, stdin for stdio), so polling ctx.Done before each
+	// blocking read can never observe cancellation: Serve would never
+	// return and its deferred Stop would never run. The watcher stops the
+	// transport, which unblocks Read for the transports that can be
+	// stopped; the deferred Stop then becomes an idempotent second call.
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			if err := transport.Stop(); err != nil {
+				s.log.ErrorContext(ctx, "MCP transport stop error", "error", err.Error())
+			}
+		case <-watchDone:
+		}
+	}()
+
 	s.log.InfoContext(ctx, "MCP server started",
 		"name", s.info.Name,
 		"version", s.info.Version,
 	)
 
 	for {
-		select {
-		case <-ctx.Done():
-			s.log.InfoContext(ctx, "MCP server stopping")
-
-			return ctx.Err()
-
-		default:
-		}
-
 		data, err := transport.Read()
 		if err != nil {
+			if ctx.Err() != nil {
+				s.log.InfoContext(ctx, "MCP server stopping")
+
+				return ctx.Err()
+			}
+
 			s.log.ErrorContext(ctx, "MCP transport read error", slog.String("error", err.Error()))
 
 			return err
@@ -135,6 +151,25 @@ func (s *MCPServer) safelyHandleMessage(ctx context.Context, data []byte) {
 				"panic", fmt.Sprint(rec),
 				"stack", string(debug.Stack()),
 			)
+
+			// Answer the request. handleMessage writes only after
+			// dispatchRequest returns, so a panic inside a handler used to
+			// leave the id unanswered: the transport stayed alive but the
+			// client waited forever. Notifications get no response.
+			if protocol.IsNotification(data) {
+				return
+			}
+
+			req, err := protocol.ParseRequest(data)
+			if err != nil {
+				return
+			}
+
+			s.writeResponse(protocol.NewErrorResponse(
+				req.ID,
+				protocol.ErrCodeInternalError,
+				protocol.ErrInternalError.Error(),
+			))
 		}
 	}()
 

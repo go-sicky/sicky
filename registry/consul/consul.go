@@ -33,9 +33,11 @@ package consul
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +47,15 @@ import (
 	"github.com/go-sicky/sicky/registry"
 	"github.com/go-sicky/sicky/utils"
 )
+
+// ErrWatchStopped is returned by Watch after Stop: the watch plan is
+// stopped permanently and a second Watch could only report a watcher that
+// is not running.
+var ErrWatchStopped = errors.New("consul registry: stopped, cannot watch again")
+
+// ErrNoWatcher reports a registry constructed without a watcher (the watch
+// plan failed to build): discovery would never refresh.
+var ErrNoWatcher = errors.New("consul registry: no watcher configured")
 
 // Consul is a consul component.
 type Consul struct {
@@ -58,6 +69,9 @@ type Consul struct {
 	// directly (concrete type) and through registry.Watch() (default
 	// registry), and a double watch would run two blocking-query loops.
 	watchOnce sync.Once
+
+	// stopped makes Watch after Stop report the truth instead of nil.
+	stopped atomic.Bool
 }
 
 // New creates a new instance (nil on invalid config).
@@ -159,7 +173,9 @@ func (rg *Consul) Register(ins *registry.Instance) (err error) {
 		for name, v := range ins.Servers {
 			data, merr := json.Marshal(v)
 			if merr != nil {
-				return fmt.Errorf("consul register marshal (server %s): %w", name, merr)
+				err = fmt.Errorf("consul register marshal (server %s): %w", name, merr)
+
+				return err
 			}
 
 			reg.Tags = append(reg.Tags, string(data))
@@ -170,7 +186,9 @@ func (rg *Consul) Register(ins *registry.Instance) (err error) {
 		for n, v := range ins.Topics {
 			data, merr := json.Marshal(v)
 			if merr != nil {
-				return fmt.Errorf("consul register marshal (topic %s): %w", n, merr)
+				err = fmt.Errorf("consul register marshal (topic %s): %w", n, merr)
+
+				return err
 			}
 
 			reg.Meta["topic-"+n] = string(data)
@@ -419,7 +437,12 @@ func (rg *Consul) Load() (instances []*registry.Instance, err error) {
 
 // Watch watches for changes.
 func (rg *Consul) Watch() error {
+	if rg.stopped.Load() {
+		return ErrWatchStopped
+	}
+
 	var werr error
+
 	rg.watchOnce.Do(func() {
 		if rg.watcher != nil {
 			if err := rg.watcher.Start(); err != nil {
@@ -436,6 +459,7 @@ func (rg *Consul) Watch() error {
 				"name", rg.options.Name,
 			)
 		} else {
+			werr = ErrNoWatcher
 			rg.options.Logger.WarnContext(
 				rg.ctx,
 				"consul registry has no watcher",
@@ -452,6 +476,8 @@ func (rg *Consul) Watch() error {
 
 // Stop stops the component and releases resources.
 func (rg *Consul) Stop() error {
+	rg.stopped.Store(true)
+
 	if rg.watcher != nil {
 		if err := rg.watcher.Stop(); err != nil {
 			return err

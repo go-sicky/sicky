@@ -80,6 +80,20 @@ type GRPCServer struct {
 	wg sync.WaitGroup
 }
 
+// accessLoggerConfig wires the parsed AccessLogger block into the
+// interceptors. Reading only opts.Logger left access_level,
+// client_error_level and server_error_level without any effect.
+func accessLoggerConfig(cfg *Config, opts *server.Options) LoggerConfig {
+	lc := LoggerConfig{Logger: opts.Logger}
+	if cfg != nil && cfg.AccessLogger != nil {
+		lc.AccessLevel = cfg.AccessLogger.AccessLevel
+		lc.ClientErrorLevel = cfg.AccessLogger.ClientErrorLevel
+		lc.ServerErrorLevel = cfg.AccessLogger.ServerErrorLevel
+	}
+
+	return lc
+}
+
 // New GRPC server.
 func New(opts *server.Options, cfg *Config) *GRPCServer {
 	opts = opts.Ensure()
@@ -197,9 +211,7 @@ func New(opts *server.Options, cfg *Config) *GRPCServer {
 			},
 		),
 		NewAccessLoggerInterceptor(
-			LoggerConfig{
-				Logger: opts.Logger,
-			},
+			accessLoggerConfig(cfg, opts),
 		),
 	), grpc.ChainStreamInterceptor(
 		NewStreamRecoveryInterceptor(
@@ -213,9 +225,7 @@ func New(opts *server.Options, cfg *Config) *GRPCServer {
 			},
 		),
 		NewStreamAccessLoggerInterceptor(
-			LoggerConfig{
-				Logger: opts.Logger,
-			},
+			accessLoggerConfig(cfg, opts),
 		),
 	))
 
@@ -305,6 +315,12 @@ func (srv *GRPCServer) Start() error {
 	}
 
 	if running || stopping {
+		if stopping {
+			// A Stop is still draining; reporting success here would
+			// advertise a listener nothing serves.
+			return utils.ErrStopTimeout
+		}
+
 		// running
 		return nil
 	}
@@ -322,7 +338,12 @@ func (srv *GRPCServer) Start() error {
 	}
 
 	if srv.running || srv.stopping {
+		stopping := srv.stopping
 		srv.Unlock()
+
+		if stopping {
+			return utils.ErrStopTimeout
+		}
 
 		// running
 		return nil

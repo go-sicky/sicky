@@ -128,7 +128,7 @@ Usage:
 Commands:
   serve, s     Start MCP server
     --transport string   Transport: stdio, http (default "stdio")
-    --listen string      HTTP listen address (default ":3000")
+    --listen string      HTTP listen address (default "127.0.0.1:3000")
     --name string        Server name
     --version string     Server version
 
@@ -149,6 +149,7 @@ Commands:
 
   generate, g  Generate code
     handler  <name> [--type fiber|http]  Generate a handler
+    model    <name> ...  Generate bun models and wire them into the project
     tool     <name>      Generate a tool definition
     resource <name>      Generate a resource definition
     prompt   <name>      Generate a prompt definition

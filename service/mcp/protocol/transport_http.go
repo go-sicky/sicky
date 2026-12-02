@@ -298,8 +298,11 @@ func (t *HTTPTransport) Write(data []byte) error {
 	case <-t.done:
 		return io.ErrClosedPipe
 	default:
-		// The client stopped reading: drop rather than block the
-		// server loop or grow without bound.
+		// The client stopped reading: drop rather than block the server
+		// loop or grow without bound. Report it — a silent drop is a
+		// response the client waits for forever, while the POST that
+		// caused it already answered 202.
+		return ErrSessionOutboxFull
 	}
 
 	return nil
@@ -393,6 +396,20 @@ func (t *HTTPTransport) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 
 		return
+	}
+
+	// An SSE response is one write that lives as long as the client stays
+	// connected, but http.Server.WriteTimeout arms a single deadline after
+	// the response headers. With the server-wide 30s that deadline kills
+	// every stream mid-conversation while handleMessage keeps answering
+	// 202 for messages whose responses can no longer be delivered. Clear
+	// the deadline for this handler only; the POST endpoint keeps it.
+	if rc := http.NewResponseController(w); rc != nil {
+		if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+
+			return
+		}
 	}
 
 	t.mu.Lock()

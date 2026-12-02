@@ -119,8 +119,16 @@ func envName(prefix, key string) string {
 //
 // It binds the flat path only, which is all that can be known before a caller
 // hands its target to ConfigUnmarshal. ConfigUnmarshal binds the rest.
-func bindSensitiveEnv(v *viper.Viper) {
-	bindSensitiveEnvAt(v, "", DefaultEnvPrefix)
+func bindSensitiveEnv(v *viper.Viper, envPrefix ...string) {
+	prefix := DefaultEnvPrefix
+	if len(envPrefix) > 0 && envPrefix[0] != "" {
+		// Init sets the viper prefix from Options.EnvPrefix; binding the
+		// hardcoded SICKY_ names here left a MYAPP_* credential unread by
+		// every path that reads through Viper() instead of ConfigUnmarshal.
+		prefix = envPrefix[0]
+	}
+
+	bindSensitiveEnvAt(v, "", prefix)
 }
 
 // bindSensitiveEnvAt is bindSensitiveEnv for a target that nests sicky.Config

@@ -32,9 +32,9 @@ package http
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,11 +54,19 @@ type HTTPClient struct {
 
 	tracer trace.Tracer
 
-	// rt is the RoundTripper used for every request. It is a
-	// *http.Client wrapping a dial-overriding transport, so a caller-supplied
-	// DialFunc costs nothing extra on the default path.
-	rt atomic.Pointer[http.Client]
+	// dialClient serves requests that carry a DialFunc. The dial override
+	// travels on the request context, so one client (and one transport)
+	// handles every destination without a per-dial-func cache.
+	dialClient *http.Client
 }
+
+// dialContextKey carries the per-request DialFunc into Transport.DialContext.
+//
+// Keying a transport cache by func value cannot work: Go funcs are not
+// comparable, and two closures over different captured addresses share a
+// code pointer. The first cache of that shape ignored every DialFunc after
+// the first and routed later requests to the first backend with no error.
+type dialContextKey struct{}
 
 // var (
 // 	clients = make(map[string]*HTTPClient, 0)
@@ -81,9 +89,10 @@ func New(opts *client.Options, cfg *Config) *HTTPClient {
 	cfg = cfg.Ensure()
 
 	clt := &HTTPClient{
-		config:  cfg,
-		ctx:     opts.Context,
-		options: opts,
+		config:     cfg,
+		ctx:        opts.Context,
+		options:    opts,
+		dialClient: newDialClient(),
 	}
 
 	clt.options.Logger.InfoContext(
@@ -174,48 +183,52 @@ func (clt *HTTPClient) Do(req *http.Request) (*http.Response, error) {
 // arbitrary — DNS rebinding protection, a fixed upstream, a service mesh.
 type DialFunc func(host string) (address string, err error)
 
-// dialTransport routes every connection through dial.
-type dialTransport struct {
-	dial DialFunc
-	base http.RoundTripper
-}
-
-func (t *dialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.base == nil {
-		t.base = http.DefaultTransport
+// newDialClient builds the transport used when a DialFunc is supplied.
+//
+// The dial override is applied in DialContext and never rewrites the
+// request URL: rewriting URL.Host also rewrote the TLS name, so an HTTPS
+// request through a DialFunc verified the certificate against the dial
+// address and a real certificate for the URL host could never validate.
+//
+// Keep-alives are disabled on this path on purpose. An idle connection is
+// keyed by host, so a pooled connection established for one DialFunc would
+// be reused by the next request to the same host with a different
+// DialFunc — silently delivering it to the previous backend. The override
+// path routes per request, so it dials per request.
+func newDialClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		base = &http.Transport{}
 	}
 
-	addr, err := t.dial(req.URL.Host)
-	if err != nil {
-		return nil, err
+	transport := base.Clone()
+	transport.DisableKeepAlives = true
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dial, ok := ctx.Value(dialContextKey{}).(DialFunc); ok && dial != nil {
+			target, err := dial(addr)
+			if err != nil {
+				return nil, err
+			}
+
+			addr = target
+		}
+
+		var dialer net.Dialer
+
+		return dialer.DialContext(ctx, network, addr)
 	}
 
-	// The Host header must keep the caller's value — that is the point of a
-	// DialFunc — so only the dial target is swapped.
-	clone := req.Clone(req.Context())
-	clone.URL.Host = addr
-
-	return t.base.RoundTrip(clone)
+	return &http.Client{Transport: transport}
 }
 
-// roundTripper returns the client to use, building the dial-overriding one at
-// most once per dial function so a hot path does not allocate a transport per
-// request.
+// roundTripper returns the client to use. The DialFunc, when present, rides
+// on the request context; there is no per-dial cache to go stale.
 func (clt *HTTPClient) roundTripper(dial DialFunc) *http.Client {
 	if dial == nil {
 		return http.DefaultClient
 	}
 
-	if c := clt.rt.Load(); c != nil {
-		return c
-	}
-
-	built := &http.Client{Transport: &dialTransport{dial: dial}}
-	if clt.rt.CompareAndSwap(nil, built) {
-		return built
-	}
-
-	return clt.rt.Load()
+	return clt.dialClient
 }
 
 // DoWithTransport is Do with an optional dial override. A nil dialFunc uses
@@ -236,6 +249,13 @@ func (clt *HTTPClient) DoWithTransport(req *http.Request, dial DialFunc) (*http.
 	}
 
 	InjectHTTP(ctx, req.Header)
+
+	// The override travels on the request context: the transport reads it in
+	// DialContext, so the URL (and therefore the Host header, the TLS SNI and
+	// certificate verification) is never rewritten.
+	if dial != nil {
+		req = req.WithContext(context.WithValue(req.Context(), dialContextKey{}, dial))
+	}
 
 	// G704 (SSRF taint) is accepted here by design: the request URL is the
 	// caller's explicit input, and a framework cannot decide for the

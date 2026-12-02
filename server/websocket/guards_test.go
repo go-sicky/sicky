@@ -33,10 +33,19 @@ package websocket
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/go-sicky/sicky/metrics"
+	"github.com/go-sicky/sicky/server"
 )
 
 // A2 regression: an absent (or negative) max_message_bytes must never
@@ -175,7 +184,7 @@ func TestSessionCapRejectsUpgrades(t *testing.T) {
 
 	// The first connection only reaches the pool once operator has run;
 	// wait for it so the second dial is not racing the first.
-	waitForPool(t, 1)
+	waitForPool(t, srv, 1)
 
 	// The handshake response itself cannot be the signal: gorilla writes
 	// the 101 before operator runs, so a rejected client still sees 101
@@ -188,7 +197,7 @@ func TestSessionCapRejectsUpgrades(t *testing.T) {
 
 	defer second.Close()
 
-	if n := SessionPool.Length(); n > 1 {
+	if n := srv.pool.Length(); n > 1 {
 		t.Fatalf("session pool holds %d sessions under a cap of 1: "+
 			"the cap must reject before allocating a session", n)
 	}
@@ -205,18 +214,95 @@ func TestSessionCapRejectsUpgrades(t *testing.T) {
 	}
 }
 
-// waitForPool polls until the session pool reaches want, or fails.
-func waitForPool(t *testing.T, want int) {
+// waitForPool polls until the server's session pool reaches want, or fails.
+func waitForPool(t *testing.T, srv *WebsocketServer, want int) {
 	t.Helper()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if SessionPool != nil && SessionPool.Length() >= want {
+		if srv.pool != nil && srv.pool.Length() >= want {
 			return
 		}
 
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	t.Fatalf("session pool never reached %d (got %d)", want, SessionPool.Length())
+	t.Fatalf("session pool never reached %d (got %d)", want, srv.pool.Length())
+}
+
+// TestAppPanicIsGeneric: the server mounted fiber's default recover, which
+// wraps the panic value as the error, and the default error handler sends
+// err.Error() to the client. A route on srv.App() leaked the panic value
+// and logged nothing; ServerPanicsTotal was only incremented for operator
+// panics.
+func TestAppPanicIsGeneric(t *testing.T) {
+	srv := New(
+		&server.Options{Name: "ws-panic-test"},
+		&Config{Network: "tcp", Address: "127.0.0.1:0", Path: "/ws"},
+	)
+	if srv == nil {
+		t.Fatal("New returned nil")
+	}
+
+	srv.App().Get("/panic", func(fiber.Ctx) error {
+		panic("secret-value-1234")
+	})
+
+	before := testutil.ToFloat64(metrics.ServerPanicsTotal.WithLabelValues("websocket", "GET"))
+
+	resp, err := srv.App().Test(httptest.NewRequest(http.MethodGet, "/panic", http.NoBody))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, _ := io.ReadAll(resp.Body)
+
+	if strings.Contains(string(body), "secret-value-1234") {
+		t.Fatalf("panic value leaked to the client: %q", body)
+	}
+
+	if got := strings.TrimSpace(string(body)); got != "internal server error" {
+		t.Fatalf("body = %q, want the generic internal error", got)
+	}
+
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	}
+
+	after := testutil.ToFloat64(metrics.ServerPanicsTotal.WithLabelValues("websocket", "GET"))
+	if after-before != 1 {
+		t.Fatalf("panic counter delta = %v, want 1", after-before)
+	}
+}
+
+// TestServersOwnTheirSessionPools: the pool used to be one package-wide
+// singleton, so the first New won every later server's PingDuration and
+// MaxIdleDuration, MaxSessions counted the other server's connections, and
+// the first server's reaper closed the second server's sockets.
+func TestServersOwnTheirSessionPools(t *testing.T) {
+	first := New(
+		&server.Options{Name: "ws-pool-a"},
+		&Config{Address: "127.0.0.1:0", Path: "/a", PingDuration: 11, MaxIdleDuration: 22},
+	)
+	second := New(
+		&server.Options{Name: "ws-pool-b"},
+		&Config{Address: "127.0.0.1:0", Path: "/b", PingDuration: 33, MaxIdleDuration: 44},
+	)
+	if first == nil || second == nil {
+		t.Fatal("New returned nil")
+	}
+
+	if first.pool == second.pool {
+		t.Fatal("two servers share one session pool")
+	}
+
+	if first.pool.pingDuration == second.pool.pingDuration {
+		t.Fatalf("servers share ping duration %v: the first New won", first.pool.pingDuration)
+	}
+
+	if second.pool.pingDuration != 33*time.Second {
+		t.Fatalf("second pool ping duration = %v, want 33s", second.pool.pingDuration)
+	}
 }

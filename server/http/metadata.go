@@ -123,13 +123,20 @@ func metadataConfigDefault(config ...MetadataConfig) MetadataConfig {
 // NewMetadataMiddleware creates a new MetadataMiddleware.
 func NewMetadataMiddleware(config ...MetadataConfig) bunrouter.MiddlewareFunc {
 	cfg := metadataConfigDefault(config...)
+	if cfg.Next == nil {
+		cfg.Next = func(context.Context) bool {
+			return false
+		}
+	}
 
 	return func(next bunrouter.HandlerFunc) bunrouter.HandlerFunc {
 		return func(w http.ResponseWriter, r bunrouter.Request) error {
-			if cfg.Next == nil {
-				cfg.Next = func(c context.Context) bool {
-					return true
-				}
+			// Resolved once, when the middleware is built. Assigning the
+			// default inside the handler mutated the captured config from
+			// every concurrent request (a data race) and never called the
+			// field, so a caller-supplied Next was dead.
+			if cfg.Next(r.Context()) {
+				return next(w, r)
 			}
 
 			ctx := r.Context()
