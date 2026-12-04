@@ -38,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sicky/sicky/server/fileserve"
 	"github.com/go-sicky/sicky/utils"
 )
 
@@ -200,6 +201,11 @@ type Config struct {
 	// because trusting the whole private range would let every
 	// same-segment client forge the client IP.
 	TrustProxies []string `json:"trust_proxy_proxies" mapstructure:"trust_proxy_proxies" yaml:"trust_proxy_proxies"`
+	// Static mounts read-only directories; Upload enables the built-in
+	// multipart endpoint. Both are validated and registered on the first
+	// Start, after the business routes.
+	Static []*fileserve.StaticConfig `json:"static" mapstructure:"static" yaml:"static"`
+	Upload *fileserve.UploadConfig   `json:"upload" mapstructure:"upload" yaml:"upload"`
 }
 
 // CORSConfig whitelists cross-origin access. An empty AllowedOrigins
@@ -556,6 +562,14 @@ func (c *Config) Ensure() *Config {
 	if c.TrustProxy == nil {
 		c.TrustProxy = new(bool)
 		*c.TrustProxy = DefaultTrustProxy
+	}
+
+	for i, mount := range c.Static {
+		c.Static[i] = mount.Ensure()
+	}
+
+	if c.Upload != nil {
+		c.Upload.Ensure(c.BodyLimit)
 	}
 
 	return c

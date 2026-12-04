@@ -47,6 +47,9 @@ import (
 	"github.com/go-sicky/sicky/utils"
 )
 
+// serverName is the server label and handler type.
+const serverName = "http"
+
 // ErrIncompleteTLSConfig is returned when only one of TLSCertPEM/TLSKeyPEM
 // is set. Falling back to plaintext silently would be a security hole, so
 // startup fails fast instead.
@@ -71,6 +74,11 @@ type HTTPServer struct {
 	// directly as a backstop: Shutdown before Serve tracks the socket
 	// would otherwise leave Serve blocked on Accept forever.
 	listener net.Listener
+
+	// registerOnce guards the config-driven static/upload routes: the
+	// router survives Stop, and bunrouter panics on a duplicate route.
+	registerOnce sync.Once
+	registerErr  error
 
 	sync.RWMutex
 	wg sync.WaitGroup
@@ -200,7 +208,7 @@ func (srv *HTTPServer) Options() *server.Options {
 
 // String returns a human-readable name.
 func (srv *HTTPServer) String() string {
-	return "http"
+	return serverName
 }
 
 // ID returns the unique instance ID.
@@ -258,6 +266,22 @@ func (srv *HTTPServer) Start() error {
 	// Hooks run unlocked: they may call accessors (Addr/Port/...) which
 	// take the read lock and would self-deadlock under the write lock.
 	srv.options.RunBeforeStart()
+
+	// Static/upload mounts register once, after user handlers and before
+	// the listener is created: a bad configuration must fail Start
+	// instead of leaving a bound port that serves nothing.
+	if err := srv.registerStatic(); err != nil {
+		srv.options.Logger.ErrorContext(
+			srv.ctx,
+			"static configuration failed",
+			"server", srv.String(),
+			"id", srv.options.ID,
+			"name", srv.options.Name,
+			"error", err.Error(),
+		)
+
+		return err
+	}
 
 	srv.Lock()
 

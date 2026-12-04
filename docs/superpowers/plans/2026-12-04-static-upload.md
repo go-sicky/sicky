@@ -1,6 +1,9 @@
 # 静态文件服务与文件上传：实施方案
 
-> 状态：规划已定稿（2026-12-04），尚未实现。
+> **归档（2026-12-04）**：本文件是实现过程的计划与决策记录，当前参考文档是
+> [`docs/static-files-and-uploads.md`](../../static-files-and-uploads.md)。
+>
+> 状态：已实现（2026-12-04）。实现与初稿的差异见 §12。
 > 范围：`server/http`（bunrouter + net/http）与 `server/fiber`（fiber v3）。
 > 目标：两个 HTTP 栈提供**语义等价**的静态文件 serve 与 multipart 上传能力，配置 schema 一致，安全默认值一致，行为由同一张一致性测试表钉住。
 
@@ -38,6 +41,8 @@
 | 文件 | 内容 |
 | --- | --- |
 | `static.go` | `StaticConfig`（`Ensure`/`Validate`）、`Mount`（`os.Root` 或任意 `fs.FS`）、路径清洗、点文件判定、index/SPA/browse 决策 |
+| `browse.go` | 两栈共用的目录列表 HTML（转义 + 逐段 URL 转义） |
+| `etag.go` | 两栈共用的弱 ETag 生成与 `If-None-Match` 匹配 |
 | `upload.go` | `UploadConfig`（`Ensure`/`Validate`）、`Uploader`、`Save`、原子写入、命名与类型校验 |
 | `errors.go` | 哨兵错误：`ErrPrefixInvalid`、`ErrDirMissing`、`ErrUploadTooLarge`、`ErrUploadTypeRejected`、`ErrUploadBadName`、`ErrUploadFieldMissing` |
 | `*_test.go` | 见 §8 |
@@ -95,7 +100,18 @@ func (m *Mount) Open(rel string) (fs.File, error)
   - `NewUpload(cfg)`：`app.Post(prefix, handler)`，handler 用 `c.Request().BodyStream()` + `multipart.NewReader` 流式读取。
 - `fiber.go`：与 http 相同的 `registerStatic() error` + `sync.Once`，在首次 `Start()` 内、bind 之前执行。
 
-### 3.4 两个栈的一致性边界
+### 3.4 为什么对外不是 middleware
+
+结论：**对外统一暴露为 `Handler`，middleware 只是 fiber 侧的内部实现细节。** 理由：
+
+- `server/http` 与 `server/fiber` 目前都没有公共的 `Use` API；中间件链在 `New()` 里一次性组装，顺序是刻意固定的（Status → Recovery → CORS → BodyLimit → Propagation → Metadata → Tracer → AccessLogger → Error）。暴露 middleware 等于把顺序责任交给调用方，任何一次插错位置都会绕过安全链（例如 body limit 之前读取上传体）。
+- bunrouter 的中间件只在**路由已选定之后**包裹 handler。根中间件确实也会包裹 `notFoundHandler`（`bunrouter.New` 在 `config.WithMiddleware` 之后用 `group.wrap` 包装 notFound），因此“在中间件里按 prefix 服务文件”**技术上可行**，但它无法区分“命中了业务路由”和“走了 404”，只能靠 prefix 抢占，等于绕开路由树的特异性判定。路由方式（`GET/HEAD <prefix>/*path`）由 bunrouter 自己决定优先级，语义明确。
+- fiber 的 `middleware/static` 本身就是 middleware，`NewStatic(...).Register` 内部用 `app.Use(prefix, guard, static.New(...))` 挂载即可，不需要把 middleware 暴露给调用方。
+- 配置驱动的挂载需要“首次 `Start()`、业务路由之后”的注册时机；`Handler` 由服务器统一调度，时机可控。若开放 `Use`，调用方在 `New` 之后自行挂载就无法保证根挂载排在业务路由之后。
+
+需要按挂载点做鉴权/改写时，v1 的做法是包一层自己的 `Handler`，或使用全局中间件；后续如确有需求，再在 `StaticConfig` 上加 `Middleware` 字段，而不是把整个文件服务改成 middleware。
+
+### 3.5 两个栈的一致性边界
 
 - 状态码、关键响应头、JSON 响应结构必须一致。
 - 目录浏览的 HTML 正文由各自实现（http 自写、fiber 内置），不做逐字节对齐；测试只断言状态与头。
@@ -152,7 +168,7 @@ func (m *Mount) Open(rel string) (fs.File, error)
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `static[].index` | `["index.html"]` | 空数组表示不返回 index |
+| `static[].index` | `["index.html"]` | 空数组同样回落到默认（fiber 的内置 index 无法表达"禁用"） |
 | `static[].cache_control` | `no-cache` | 空值回落到默认；禁止 CR/LF |
 | `static[].byte_range` | `true` | 指针类型，显式 false 才关闭 |
 | `static[].prefix` | 无默认，必填 | 必须 `/` 开头、不以 `/` 结尾（根为 `/`） |
@@ -198,7 +214,7 @@ upload "/upload": max_total_bytes 33554432 exceeds body_limit 4194304
 | `spa=true`，带扩展名未命中 | 404（不把缺失的 JS 当 HTML 返回） |
 | 点文件（任一路径段以 `.` 开头） | 404（`dotfiles: true` 才放行） |
 | 含 `..`、NUL、控制字符、反斜杠 | 404 |
-| 越界符号链接 | 404（`os.Root` 保证；`follow_symlinks: false` 时最终段是符号链接也 404） |
+| 越界符号链接 | 404（`os.Root` 保证；`follow_symlinks: false` 时最终段是符号链接也 404；`true` 时只允许**相对**的根内链接，绝对链接仍被拒绝） |
 | 非 `GET`/`HEAD` | 405（`OPTIONS` 先由 CORS 中间件处理） |
 
 根挂载（`prefix: "/"`）：允许。两栈都在首次 `Start()` 注册，排在业务路由之后；SPA 回退只对 `Accept: text/html` 生效，因此 API 客户端拿到的仍是 404，不会收到 `index.html`。
@@ -210,7 +226,7 @@ upload "/upload": max_total_bytes 33554432 exceeds body_limit 4194304
 ### 6.1 路由与请求
 
 - 仅 `POST <prefix>`，`multipart/form-data`，字段名 `upload.field`（默认 `file`）。
-- 两个栈都**流式**读取：http 用 `r.MultipartReader()`；fiber 用 `c.Request().BodyStream()` + `multipart.NewReader`。不整包进内存。
+- 两个栈都**不**把整个请求复制到内存：http 用 `r.MultipartReader()` 逐 part 流式读取；fiber 使用 `Request.MultipartForm()`（fasthttp 已把请求体缓冲，超过阈值的 part 会落到临时文件，`RemoveMultipartFormFiles` 负责清理）。可观察语义一致，内存路径不同。
 - `max_files` 超出 → 400。
 - 整个请求体仍受全局 `body_limit` 约束（http 的 `MaxBytesReader` / fiber 的 `BodyLimit`）；上传自身的 `max_total_bytes` 在读取过程中累计校验。
 
@@ -269,7 +285,7 @@ upload "/upload": max_total_bytes 33554432 exceeds body_limit 4194304
 ## 7. 可观测性
 
 - 静态与上传请求都经过现有中间件链：访问日志、RED 指标、panic 恢复、CORS 自动生效。
-- 两栈 `TracerConfig` 新增 `SkipPrefixes []string`（与 `SkipPaths` 并存）。默认 `["/static", "/assets", "/uploads"]`；配置的静态/上传前缀在注册时追加。匹配按路径段边界，避免 `/assets2` 误伤。
+- 两栈 `TracerConfig` 新增 `SkipPrefixes []string`（与 `SkipPaths` 并存）。默认 `["/static", "/assets", "/uploads"]`；按路径段边界匹配，避免 `/assets2` 误伤。自定义挂载前缀目前需要通过 Go API 传给 `TracerConfig`，不会在注册时自动追加。
 - `metrics/metrics.go` 新增：
   - `sicky_upload_files_total{server,result}`
   - `sicky_upload_bytes_total{server,result}`
@@ -345,3 +361,19 @@ upload "/upload": max_total_bytes 33554432 exceeds body_limit 4194304
 - 目录浏览 HTML 的具体样式（两栈允许不同，只要求转义与可点击）。
 - 上传是否额外返回 `sha256`（需要多读一遍文件，暂不做）。
 - `serve_prefix` 是否支持自定义 `Cache-Control` 之外的下载头（`Content-Disposition`），暂不做。
+
+## 12. 实现与初稿的差异
+
+- **bunrouter 只注册 `/*path`**：bunrouter 把通配 handler 存在父节点上，`/assets/*path` 同时匹配 `/assets`，再注册 `/assets` 会 panic（重复路由）。根挂载同理只用 `/*path`。
+- **fiber 的 ETag/304 由 guard 实现**：fiber 的 `middleware/static` 没有暴露 fasthttp 的 `GenerateETag`，所以 guard 在交给 static 之前 stat 文件、写弱 ETag，并自行处理 `If-None-Match`。`Last-Modified`/Range 仍由 fasthttp 负责。
+- **fiber 的目录重定向由 guard 实现**：fasthttp 默认 302，guard 改为 301，与 http 对齐。
+- **目录浏览由 guard/自写 handler 实现**：fiber 内置 listing 不过滤点文件；两栈统一走 `fileserve.BrowseHTML`，正文也一致。
+- **405 的栈差异保留**：http 由 bunrouter 自己的 method-not-allowed 回答（无自定义头/正文），fiber 由 guard 返回纯文本。状态码一致，正文不作为契约。
+- **fasthttp 在路由前规范化 `..`**：`/assets/../x` 根本到不了挂载，落到 app 404；http 到挂载后由 `Resolve` 拒绝。两者都是 404，且都不能选中文件。
+- **`os.Root` 拒绝绝对符号链接**，即使目标在根内。`follow_symlinks: true` 只放行相对链接；这是标准库的安全语义，不是本实现的取舍。
+- **`index` 空数组回落到 `index.html`**：fiber 的 `IndexNames` 无法表达"禁用 index"，为一致性两边都回落到默认。
+- **fiber 上传走 `Request.MultipartForm()`**：fasthttp 的 `BodyStream()` 只用于客户端流式请求，服务端 body 已缓冲；解析后临时文件由 `RemoveMultipartFormFiles` 清理。http 仍逐 part 流式读取。
+- **tracer 前缀不自动追加**：`SkipPrefixes` 只有默认列表，自定义挂载前缀通过 Go API 传入。
+- 新增哨兵 `ErrUploadExceedsBodyLimit`，让 `Start()` 的错误可用 `errors.Is` 匹配。
+- `utils.MatchPathPrefix`/`MatchAnyPathPrefix` 是两栈 tracer 共用的段边界匹配。
+- mod upgrade 后 OTel SDK 升到 v1.48.0（semconv schema 1.45.0），`tracer/internal/otlp.go` 的 semconv 导入从 v1.43.0 同步到 v1.45.0，否则 `resource.Merge` 因 schema 冲突失败、tracer 拒绝初始化。

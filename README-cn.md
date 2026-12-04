@@ -508,6 +508,41 @@ srv.App().Post("/users", createUser)
 > ⚠️ 别用废弃的 `server/http.CORSMiddleware`（现在是 deny-all 别名，挂了等于全拒）。
 > 要用 `NewCORSMiddleware` + 显式白名单。
 
+### 静态文件与上传（HTTP + Fiber）
+
+`server/http` 与 `server/fiber` 共用 `server/fileserve`，同一请求在两个栈上返回一致的状态码与关键响应头。挂载由配置驱动，在首次 `Start()` 内、业务 handler 之后注册。
+
+```json
+{
+  "server": {
+    "http": {
+      "body_limit": 33554432,
+      "static": [
+        { "prefix": "/assets", "dir": "./public/assets", "cache_control": "public, max-age=3600" },
+        { "prefix": "/", "dir": "./public", "spa": true }
+      ],
+      "upload": {
+        "prefix": "/upload",
+        "dir": "./data/uploads",
+        "max_file_bytes": 10485760,
+        "allowed_extensions": [".png", ".jpg", ".pdf"],
+        "allowed_mime_prefixes": ["image/", "application/pdf"],
+        "serve_prefix": "/uploads"
+      }
+    }
+  }
+}
+```
+
+- 仅 `GET`/`HEAD`；支持 index、可选目录浏览、可选 SPA 回退（只对 `Accept: text/html` 生效，API 客户端仍拿到真实 404）、ETag/Last-Modified/Range（304/206/416）。
+- 点文件与越界符号链接一律 404；本地目录的每次访问都经过 `os.Root`。
+- 上传是显式开启（配置里出现 `upload` 块）。落盘名 `<uuidv7>.<ext>`，扩展名白名单 + 嗅探 MIME 双重校验，临时文件 + rename 原子提交。**没有内置鉴权**，生产环境必须放在鉴权中间件/网关之后。
+- `max_total_bytes` 默认取有效的 `body_limit`；显式配置得更大时 `Start()` 直接报错并点名字段。
+- `serve_prefix` 默认为空：上传文件默认私有，显式配置后才追加只读挂载。
+- Go API：`NewStatic(cfg)`、`NewUpload(cfg, bodyLimit)` 返回对应栈的 `Handler`；`Config.Static` / `Config.Upload` 只是调用它们。
+
+完整参考：[`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md)。
+
 ### gRPC Server
 
 ```go
@@ -870,6 +905,7 @@ sicky help        # 另有：sicky serve -h、sicky new -h
 |---|---|
 | `sicky` | 编排器 —— `Init()`（返回 error；`ErrVersionShown`/`ErrAlreadyInitialized` 哨兵）、`Run()`（返回 join 后的 error，优雅关机）、`Viper()`、`ConfigUnmarshal()`、生命周期 hook（`Before/AfterStart/Stop`，HUP 触发 `OnReload`）、`FlagSwitch`、Manager |
 | `server` | Server 接口 + Fiber、gRPC、net/http（bunrouter）、TCP、UDP、WebSocket 实现（有 `Set/Get/Default`） |
+| `server/fileserve` | 两个 HTTP 实现共用的静态挂载与上传策略 |
 | `broker` | Broker 接口 + NATS、JetStream、NSQ 实现 |
 | `client` | Client 接口 + gRPC、HTTP、TCP、UDP、WebSocket 实现（gRPC 支持 TLS 1.2+ mTLS fail-fast 和基于注册池的服务发现；发现模式有 NotifyChan watcher + 30s resync，`Disconnect` 停） |
 | `service` | Service 接口 + Standard（后台）、Interactive（CLI）、MCP（+ `mcp/protocol`） |
@@ -897,6 +933,8 @@ make verify         # 每次提交的门：fmt-check、vet、lint、build、race
 make full           # 另外加 tidy-check、vuln、cover —— 发版前跑
 make help           # 列出全部 target
 ```
+
+参考文档与历史计划索引在 [`docs/README.md`](docs/README.md)。
 
 pre-commit hook 执行的就是 `make verify`，所以提交不可能绕过它。只有在失败原因可证明与暂存改动无关时，才用 `git commit --no-verify`。
 

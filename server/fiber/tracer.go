@@ -55,10 +55,18 @@ type TracerConfig struct {
 	// burn trace-backend budget). Nil selects the default probe list;
 	// set an explicit empty slice to trace everything.
 	SkipPaths []string
+	// SkipPrefixes bypasses span creation for a whole subtree, matched on
+	// a segment boundary. Static mounts are the reason it exists: one
+	// span per asset would spend the trace budget on files nobody
+	// inspects. Nil selects the default list.
+	SkipPrefixes []string
 }
 
 // DefaultTracerSkipPaths covers the conventional probe endpoints.
 var DefaultTracerSkipPaths = []string{"/health", "/metrics", "/docs"}
+
+// DefaultTracerSkipPrefixes covers the conventional static mount prefixes.
+var DefaultTracerSkipPrefixes = []string{"/static", "/assets", "/uploads"}
 
 // TracerConfigDefault is a shared fiber value.
 var TracerConfigDefault = TracerConfig{
@@ -67,6 +75,7 @@ var TracerConfigDefault = TracerConfig{
 	SpanIDContextKey:  DefaultSpanIDContextKey,
 	TraceIDContextKey: DefaultTraceIDContextKey,
 	SkipPaths:         DefaultTracerSkipPaths,
+	SkipPrefixes:      DefaultTracerSkipPrefixes,
 }
 
 func tracerConfigDefault(config ...TracerConfig) TracerConfig {
@@ -81,6 +90,10 @@ func tracerConfigDefault(config ...TracerConfig) TracerConfig {
 
 	if cfg.SkipPaths == nil {
 		cfg.SkipPaths = append([]string(nil), TracerConfigDefault.SkipPaths...)
+	}
+
+	if cfg.SkipPrefixes == nil {
+		cfg.SkipPrefixes = append([]string(nil), TracerConfigDefault.SkipPrefixes...)
 	}
 
 	if cfg.SpanIDContextKey == "" {
@@ -107,6 +120,10 @@ func NewTracerMiddleware(config ...TracerConfig) fiber.Handler {
 			if c.Path() == p {
 				return c.Next()
 			}
+		}
+
+		if utils.MatchAnyPathPrefix(c.Path(), cfg.SkipPrefixes) {
+			return c.Next()
 		}
 
 		if cfg.Tracer == nil {

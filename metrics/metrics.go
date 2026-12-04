@@ -107,6 +107,31 @@ var (
 		},
 		[]string{labelServer, labelDirection},
 	)
+	// UploadFilesTotal counts built-in upload outcomes.
+	UploadFilesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sicky_upload_files_total",
+			Help: "Number of built-in upload files stored or rejected, by server and result.",
+		},
+		[]string{labelServer, labelResult},
+	)
+	// UploadBytesTotal counts stored upload bytes.
+	UploadBytesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sicky_upload_bytes_total",
+			Help: "Number of bytes stored by the built-in upload endpoint, by server and result.",
+		},
+		[]string{labelServer, labelResult},
+	)
+	// UploadDuration observes one upload request.
+	UploadDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "sicky_upload_duration_seconds",
+			Help:    "Built-in upload request latency by server.",
+			Buckets: DefaultBuckets,
+		},
+		[]string{labelServer},
+	)
 
 	// Client Metrics.
 
@@ -660,6 +685,19 @@ func ObserveClientRequest(client, method, host, code string, d time.Duration) {
 	observer.Observe(d.Seconds())
 }
 
+// ObserveUpload records one built-in upload request. result is a fixed
+// label (ok, too_large, type_rejected, bad_request, io_error); size is the
+// number of stored bytes (zero for a rejected request).
+func ObserveUpload(server, result string, size int64, d time.Duration) {
+	UploadFilesTotal.WithLabelValues(server, result).Inc()
+
+	if size > 0 {
+		UploadBytesTotal.WithLabelValues(server, result).Add(float64(size))
+	}
+
+	UploadDuration.WithLabelValues(server).Observe(d.Seconds())
+}
+
 // ObserveBrokerPublish records one publish attempt.
 func ObserveBrokerPublish(broker, topic string, start time.Time, err error) {
 	result := ResultOf(err)
@@ -748,6 +786,9 @@ func init() {
 	Register("sicky_server_connections", ServerConnections)
 	Register("sicky_server_panics_total", ServerPanicsTotal)
 	Register("sicky_server_io_bytes_total", ServerIOBytesTotal)
+	Register("sicky_upload_files_total", UploadFilesTotal)
+	Register("sicky_upload_bytes_total", UploadBytesTotal)
+	Register("sicky_upload_duration_seconds", UploadDuration)
 
 	Register("sicky_client_requests_total", ClientRequestsTotal)
 	Register("sicky_client_request_duration_seconds", ClientRequestDuration)

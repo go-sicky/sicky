@@ -121,7 +121,7 @@ func NewAccessLoggerMiddleware(config ...AccessLoggerMiddlewareConfig) bunrouter
 				status = http.StatusOK
 			}
 
-			metrics.ObserveServerRequest("http", metrics.NormalizeHTTPMethod(r.Method), metrics.NormalizeRouteLabel(r.Route()), strconv.Itoa(status), end.Sub(start))
+			metrics.ObserveServerRequest(serverName, metrics.NormalizeHTTPMethod(r.Method), metrics.NormalizeRouteLabel(r.Route()), strconv.Itoa(status), end.Sub(start))
 
 			// Fixed-order slice: one alloc, stable field order for log
 			// indexing (a map here costs an extra alloc plus random order).

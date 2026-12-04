@@ -409,6 +409,41 @@ srv.App().Post("/users", createUser)
 > })
 > ```
 
+### Static Files & Uploads (HTTP + Fiber)
+
+`server/http` and `server/fiber` share one implementation (`server/fileserve`), so both stacks answer the same static/upload requests identically. Mounts are configuration-driven and registered on the first `Start()`, after the business handlers.
+
+```json
+{
+  "server": {
+    "http": {
+      "body_limit": 33554432,
+      "static": [
+        { "prefix": "/assets", "dir": "./public/assets", "cache_control": "public, max-age=3600" },
+        { "prefix": "/", "dir": "./public", "spa": true }
+      ],
+      "upload": {
+        "prefix": "/upload",
+        "dir": "./data/uploads",
+        "max_file_bytes": 10485760,
+        "allowed_extensions": [".png", ".jpg", ".pdf"],
+        "allowed_mime_prefixes": ["image/", "application/pdf"],
+        "serve_prefix": "/uploads"
+      }
+    }
+  }
+}
+```
+
+- `GET`/`HEAD` only; index files, optional directory browsing, optional SPA fallback (only for `Accept: text/html`, so API clients still get a real 404), ETag/Last-Modified/Range with 304/206/416.
+- Dotfiles and symlinks that leave the mount are denied; every local path goes through `os.Root`.
+- Upload is opt-in (presence of the `upload` block). Files are stored as `<uuidv7>.<ext>`, checked against the extension allow list and the sniffed MIME type, and written atomically. **There is no built-in authentication** — put the endpoint behind an auth middleware or gateway.
+- `max_total_bytes` defaults to the effective `body_limit`; an explicitly larger value fails `Start()` with a message naming both fields.
+- `serve_prefix` is empty by default, so uploaded files stay private until you opt in to a read-only mount.
+- Go API: `NewStatic(cfg)` and `NewUpload(cfg, bodyLimit)` return the stack's `Handler`; `Config.Static` / `Config.Upload` simply call them.
+
+Full reference: [`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md).
+
 ### gRPC Server
 
 ```go
@@ -780,6 +815,7 @@ sicky help        # also: sicky serve -h, sicky new -h
 |---|---|
 | `sicky` | Core orchestrator — `Init()` (returns error; `ErrVersionShown`/`ErrAlreadyInitialized` sentinels), `Run()` (returns joined error, graceful shutdown), `Viper()`, `ConfigUnmarshal()`, lifecycle hooks (`Before/AfterStart/Stop`, `OnReload` on SIGHUP), `FlagSwitch`, Manager |
 | `server` | Server interface + Fiber, gRPC, net/http (bunrouter), TCP, UDP, WebSocket implementations |
+| `server/fileserve` | Stack-neutral static mount and upload policy shared by the two HTTP implementations |
 | `broker` | Broker interface + NATS, JetStream, NSQ implementations |
 | `client` | Client interface + gRPC, HTTP, TCP, UDP, WebSocket implementations (gRPC supports TLS 1.2+ mTLS fail-fast and registry-based service discovery) |
 | `service` | Service interface + Standard (background), Interactive (CLI), MCP (+ `mcp/protocol`) |
@@ -807,6 +843,8 @@ make verify         # per-commit gate: fmt-check, vet, lint, build, race (~19s w
 make full           # additionally tidy-check, vuln, cover — run before releasing
 make help           # list every target
 ```
+
+Reference and historical documents are indexed in [`docs/README.md`](docs/README.md).
 
 The pre-commit hook runs `make verify`, so a commit cannot land without it. Use `git commit --no-verify` only when a failure is provably unrelated to the staged change.
 

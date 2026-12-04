@@ -58,6 +58,9 @@ import (
 // with one errors.Is works across every implementation.
 var ErrIncompleteTLSConfig = server.ErrIncompleteTLSConfig
 
+// serverName is the server label and handler type.
+const serverName = "fiber"
+
 // ErrShutdownTimeout is returned when graceful shutdown exceeds
 // ShutdownTimeout; draining continues in the background.
 var ErrShutdownTimeout = errors.New("graceful shutdown timed out")
@@ -79,6 +82,11 @@ type FiberServer struct {
 	// directly: relying solely on fasthttp shutdown races with Serve
 	// registering the listener (shutdown first = Serve blocks forever).
 	listener net.Listener
+
+	// registerOnce guards the config-driven static/upload routes: the app
+	// survives Stop and re-registering the same route would duplicate it.
+	registerOnce sync.Once
+	registerErr  error
 
 	sync.RWMutex
 	wg sync.WaitGroup
@@ -322,7 +330,7 @@ func (srv *FiberServer) Options() *server.Options {
 
 // String returns a human-readable name.
 func (srv *FiberServer) String() string {
-	return "fiber"
+	return serverName
 }
 
 // ID returns the unique instance ID.
@@ -361,6 +369,22 @@ func (srv *FiberServer) Start() error {
 	// Hooks run unlocked: they may call accessors (Addr/Port/...) which
 	// take the read lock and would self-deadlock under the write lock.
 	srv.options.RunBeforeStart()
+
+	// Config-driven mounts register once, after the business routes and
+	// before the listener exists. Order matters here: fiber matches in
+	// registration order, so a root SPA mount must come last.
+	if err := srv.registerStatic(); err != nil {
+		srv.options.Logger.ErrorContext(
+			srv.ctx,
+			"static configuration failed",
+			"server", srv.String(),
+			"id", srv.options.ID,
+			"name", srv.options.Name,
+			"error", err.Error(),
+		)
+
+		return err
+	}
 
 	srv.Lock()
 

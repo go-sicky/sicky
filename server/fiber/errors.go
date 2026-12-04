@@ -118,7 +118,7 @@ func NewErrorHandler() fiber.ErrorHandler {
 // labels the panic metric; it defaults to "fiber", and server/websocket
 // passes its own so the two stacks do not share a series.
 func NewPanicHandler(l logger.GeneralLogger, server ...string) func(c fiber.Ctx, r any) error {
-	name := "fiber"
+	name := serverName
 	if len(server) > 0 && server[0] != "" {
 		name = server[0]
 	}

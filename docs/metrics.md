@@ -8,7 +8,8 @@ mapping table below.
 Helpers in `metrics/metrics.go` keep call sites to one line:
 `ObserveServerRequest`, `ObserveClientRequest`, `ObserveBrokerPublish`,
 `ObserveBrokerHandler`, `ObserveJobRun`, `ObserveRegistryOp`,
-`ObserveInfraOp`, `CountInfraInit`, `SetInfraUp`, `ResultOf`.
+`ObserveInfraOp`, `ObserveUpload`, `CountInfraInit`, `SetInfraUp`,
+`ResultOf`.
 
 Histogram buckets: RPC/HTTP `{.005,.01,.025,.05,.1,.25,.5,1,2.5,5,10}`;
 infra slow paths `{.01,.05,.1,.25,.5,1,2.5,5,15,30}`.
@@ -27,6 +28,20 @@ infra slow paths `{.01,.05,.1,.25,.5,1,2.5,5,15,30}`.
 gRPC code is the real `status.Code` (not hardcoded 200). HTTP/Fiber route is
 the route template. `Call()`-less protocols (TCP/UDP/WS) use
 `method=data|datagram|text|binary`.
+
+## Static files and uploads (http / fiber)
+
+| Metric | Labels |
+|---|---|
+| `sicky_upload_files_total` | `server,result=ok/too_large/type_rejected/bad_request/io_error` |
+| `sicky_upload_bytes_total` | `server,result` |
+| `sicky_upload_duration_seconds` | `server` |
+
+Static responses are covered by the normal server RED series (the request
+passes the whole middleware chain); no per-file labels are added. Upload
+size and result are counted once per request, not once per multipart part.
+See [`static-files-and-uploads.md`](static-files-and-uploads.md) for the
+endpoint, limits and security model.
 
 ## Client (5 protocols)
 

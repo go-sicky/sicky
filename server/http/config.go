@@ -33,6 +33,7 @@ package http
 import (
 	"time"
 
+	"github.com/go-sicky/sicky/server/fileserve"
 	"github.com/go-sicky/sicky/utils"
 )
 
@@ -133,6 +134,11 @@ type Config struct {
 	// ShutdownTimeout bounds graceful shutdown; lingering connections
 	// are cut off past the deadline instead of hanging Stop forever.
 	ShutdownTimeout time.Duration `json:"shutdown_timeout" mapstructure:"shutdown_timeout" yaml:"shutdown_timeout"`
+	// Static mounts read-only directories; Upload enables the built-in
+	// multipart endpoint. Both are validated and registered on the first
+	// Start, after the business handlers.
+	Static []*fileserve.StaticConfig `json:"static" mapstructure:"static" yaml:"static"`
+	Upload *fileserve.UploadConfig   `json:"upload" mapstructure:"upload" yaml:"upload"`
 }
 
 // DefaultConfig returns the default configuration.
@@ -267,6 +273,14 @@ func (c *Config) Ensure() *Config {
 
 	if c.ShutdownTimeout == 0 {
 		c.ShutdownTimeout = DefaultShutdownTimeout
+	}
+
+	for i, mount := range c.Static {
+		c.Static[i] = mount.Ensure()
+	}
+
+	if c.Upload != nil {
+		c.Upload.Ensure(c.BodyLimit)
 	}
 
 	return c

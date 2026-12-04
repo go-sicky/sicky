@@ -124,7 +124,7 @@ func NewAccessLoggerMiddleware(config ...AccessLoggerMiddlewareConfig) fiber.Han
 			status, _ = mapFiberError(chainErr)
 		}
 
-		metrics.ObserveServerRequest("fiber", metrics.NormalizeHTTPMethod(c.Method()), routeLabel(c), strconv.Itoa(status), end.Sub(start))
+		metrics.ObserveServerRequest(serverName, metrics.NormalizeHTTPMethod(c.Method()), routeLabel(c), strconv.Itoa(status), end.Sub(start))
 		// Fixed-order slice: one alloc, stable field order for log
 		// indexing (a map here costs an extra alloc plus random order).
 		args := []any{
