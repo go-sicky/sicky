@@ -87,3 +87,23 @@ func TestCryptoPassword(t *testing.T) {
 		t.Fatalf("digest length = %d, want 64", len(h))
 	}
 }
+
+// ListFilter carries typed sort keys next to the deprecated raw-SQL list;
+// Validate must clamp paging without dropping the caller's ordering.
+func TestListFilterKeepsTypedOrder(t *testing.T) {
+	f := &ListFilter{
+		Offset: -1,
+		Limit:  -1,
+		Order:  []Order{{Column: "name", Desc: true}},
+	}
+
+	f.Validate()
+
+	if f.Offset != 0 || f.Limit != 10 {
+		t.Fatalf("Validate clamped to offset=%d limit=%d, want 0/10", f.Offset, f.Limit)
+	}
+
+	if len(f.Order) != 1 || f.Order[0] != (Order{Column: "name", Desc: true}) {
+		t.Fatalf("Validate altered Order: %+v", f.Order)
+	}
+}

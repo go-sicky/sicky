@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sicky": {
+      "command": "sicky",
+      "args": ["mcp", "--transport", "stdio"]
+    }
+  }
+}

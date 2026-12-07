@@ -41,6 +41,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -56,6 +57,7 @@ import (
 	"github.com/go-sicky/sicky/infra"
 	"github.com/go-sicky/sicky/logger"
 	"github.com/go-sicky/sicky/metrics"
+	"github.com/go-sicky/sicky/openapi"
 	"github.com/go-sicky/sicky/registry"
 	"github.com/go-sicky/sicky/utils"
 )
@@ -74,6 +76,9 @@ type HealthCheck func(ctx context.Context) error
 var (
 	healthCheckers   = make(map[string]HealthCheck)
 	healthCheckersMu sync.RWMutex
+
+	infraProbes   = make(map[string]func(context.Context) error)
+	infraProbesMu sync.RWMutex
 )
 
 // RegisterHealthChecker adds a business health check merged into the
@@ -96,6 +101,37 @@ func UnregisterHealthChecker(name string) {
 	defer healthCheckersMu.Unlock()
 
 	delete(healthCheckers, name)
+}
+
+// RegisterInfraProbe adds a custom infrastructure probe to /health and
+// /ready. The built-in Redis/Bun/... probes remain; use a distinct name.
+func RegisterInfraProbe(name string, probe func(context.Context) error) {
+	if name == "" || probe == nil {
+		return
+	}
+
+	infraProbesMu.Lock()
+	defer infraProbesMu.Unlock()
+
+	infraProbes[name] = probe
+}
+
+// UnregisterInfraProbe removes a custom infrastructure probe.
+func UnregisterInfraProbe(name string) {
+	infraProbesMu.Lock()
+	defer infraProbesMu.Unlock()
+
+	delete(infraProbes, name)
+}
+
+func snapshotInfraProbes() map[string]func(context.Context) error {
+	infraProbesMu.RLock()
+	defer infraProbesMu.RUnlock()
+
+	out := make(map[string]func(context.Context) error, len(infraProbes))
+	maps.Copy(out, infraProbes)
+
+	return out
 }
 
 func snapshotHealthCheckers() map[string]HealthCheck {
@@ -130,6 +166,10 @@ type Manager struct {
 	// sequential callers still each get a real-time pass, so readiness
 	// never reports a stale reading.
 	healthProbes singleflight.Group
+
+	healthCacheMu         sync.Mutex
+	healthCacheUntil      time.Time
+	healthCacheComponents []componentHealth
 
 	metricsRegistry *prometheus.Registry
 
@@ -208,6 +248,117 @@ func (m *Manager) Port() int {
 	return portV
 }
 
+// ApplyReloadConfig applies the manager settings that can change without a
+// restart and returns the names of those that cannot.
+//
+// The listener address, TLS material, timeouts and endpoint paths are bound
+// when Start builds the http.Server and its mux, so a reload cannot apply
+// them. They are reported rather than silently dropped: an operator who edits
+// the bind address and sees a successful reload would otherwise believe the
+// process moved.
+func (m *Manager) ApplyReloadConfig(next *ManagerConfig) []string {
+	if next == nil {
+		return nil
+	}
+
+	next = next.Ensure()
+
+	m.Lock()
+	defer m.Unlock()
+
+	if m.config == nil {
+		m.config = next
+
+		return nil
+	}
+
+	cur := m.config
+	ignored := make([]string, 0, 12)
+
+	if next.Address != cur.Address {
+		ignored = append(ignored, "manager.address")
+	}
+
+	if next.AdvertiseAddress != cur.AdvertiseAddress {
+		ignored = append(ignored, "manager.advertise_address")
+	}
+
+	if (next.Enable == nil) != (cur.Enable == nil) || (next.Enable != nil && *next.Enable != *cur.Enable) {
+		ignored = append(ignored, "manager.enable")
+	}
+
+	if next.EnableSwagger != cur.EnableSwagger {
+		ignored = append(ignored, "manager.enable_swagger")
+	}
+
+	if next.EnablePprof != cur.EnablePprof {
+		ignored = append(ignored, "manager.enable_pprof")
+	}
+
+	if next.EnableOpenAPI != cur.EnableOpenAPI {
+		ignored = append(ignored, "manager.enable_openapi")
+	}
+
+	if next.TLSCertPEM != cur.TLSCertPEM || next.TLSKeyPEM != cur.TLSKeyPEM {
+		ignored = append(ignored, "manager.tls_cert_pem/manager.tls_key_pem")
+	}
+
+	if next.ReadTimeout != cur.ReadTimeout {
+		ignored = append(ignored, "manager.read_timeout")
+	}
+
+	if next.WriteTimeout != cur.WriteTimeout {
+		ignored = append(ignored, "manager.write_timeout")
+	}
+
+	if next.IdleTimeout != cur.IdleTimeout {
+		ignored = append(ignored, "manager.idle_timeout")
+	}
+
+	if next.ShutdownTimeout != cur.ShutdownTimeout {
+		ignored = append(ignored, "manager.shutdown_timeout")
+	}
+
+	paths := []struct {
+		field string
+		prev  string
+		next  string
+	}{
+		{"manager.metrics_path", cur.MetricsPath, next.MetricsPath},
+		{"manager.health_path", cur.HealthPath, next.HealthPath},
+		{"manager.live_path", cur.LivePath, next.LivePath},
+		{"manager.ready_path", cur.ReadyPath, next.ReadyPath},
+		{"manager.version_path", cur.VersionPath, next.VersionPath},
+		{"manager.info_path", cur.InfoPath, next.InfoPath},
+		{"manager.swagger_path", cur.SwaggerPath, next.SwaggerPath},
+		{"manager.config_path", cur.ConfigPath, next.ConfigPath},
+		{"manager.service_pool_path", cur.ServicePoolPath, next.ServicePoolPath},
+		{"manager.openapi_path", cur.OpenAPIPath, next.OpenAPIPath},
+	}
+
+	for _, p := range paths {
+		if p.prev != p.next {
+			ignored = append(ignored, p.field)
+		}
+	}
+
+	cur.AuthToken = next.AuthToken
+	cur.ProtectMetrics = next.ProtectMetrics
+	cur.ExposeConfig = next.ExposeConfig
+	cur.HealthCacheTTL = next.HealthCacheTTL
+	cur.AllowedHosts = append([]string(nil), next.AllowedHosts...)
+
+	return ignored
+}
+
+// SetRootConfig replaces the configuration /config exposes.
+func (m *Manager) SetRootConfig(cfg *Config) {
+	m.Lock()
+	defer m.Unlock()
+
+	m.cfgVar = cfg
+}
+
 // Start starts the component.
 func (m *Manager) Start() error {
 	m.Lock()
@@ -269,8 +420,19 @@ func (m *Manager) Start() error {
 		servePlaintext = false
 	}
 
+	metricsHandler := m.metrics()
+	if cfg.ProtectMetrics {
+		metricsHandler = m.guardSensitive(metricsHandler)
+	}
+
+	if cfg.EnablePprof {
+		if err := pprofPathConflict(cfg); err != nil {
+			return err
+		}
+	}
+
 	mux := http.NewServeMux()
-	mux.Handle(cfg.MetricsPath, m.metrics())
+	mux.Handle(cfg.MetricsPath, metricsHandler)
 	mux.Handle(cfg.HealthPath, m.health())
 	mux.Handle(cfg.LivePath, m.live())
 	mux.Handle(cfg.ReadyPath, m.ready())
@@ -278,6 +440,25 @@ func (m *Manager) Start() error {
 	mux.Handle(cfg.InfoPath, m.info())
 	mux.Handle(cfg.ConfigPath, m.guardSensitive(m.cfg()))
 	mux.Handle(cfg.ServicePoolPath, m.guardSensitive(m.servicePool()))
+
+	if cfg.EnablePprof {
+		pprofMux := http.NewServeMux()
+		pprofMux.HandleFunc("/debug/pprof/", pprof.Index)
+		pprofMux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		pprofMux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		pprofMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		pprofMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		mux.Handle("/debug/pprof/", m.guardSensitive(pprofMux))
+	}
+
+	if cfg.EnableOpenAPI {
+		mux.Handle(cfg.OpenAPIPath, openapi.Default().Handler(openapi.Info{
+			Title:       m.appName,
+			Version:     m.appVersion,
+			Description: "Code-first OpenAPI document served by sicky.",
+		}))
+	}
+
 	srv.Handler = mux
 
 	// Bind synchronously so a port conflict is a real Start error instead
@@ -316,6 +497,10 @@ func (m *Manager) Start() error {
 	m.wg.Add(1)
 	m.srv = srv
 	m.running = true
+	m.healthCacheMu.Lock()
+	m.healthCacheUntil = time.Time{}
+	m.healthCacheComponents = nil
+	m.healthCacheMu.Unlock()
 	m.Unlock()
 
 	if cfg.AuthToken == "" && isExternalListen(cfg.Address) {
@@ -553,7 +738,8 @@ func (t *authThrottle) reset(source string) {
 // guardSensitive enforces Bearer auth on debug/topology endpoints
 // (/config, /services) when AuthToken is set. Without a token, only
 // loopback clients may reach them, so a default external bind (:8888)
-// does not leak config or topology. /metrics stays public.
+// does not leak config or topology. /metrics stays public unless
+// ManagerConfig.ProtectMetrics opts into the same guard.
 func (m *Manager) guardSensitive(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.RLock()
@@ -659,6 +845,26 @@ func hostAllowed(host, listenAddr string, allowedHosts []string) bool {
 	return false
 }
 
+func pprofPathConflict(cfg *ManagerConfig) error {
+	for _, path := range []string{
+		cfg.MetricsPath,
+		cfg.HealthPath,
+		cfg.LivePath,
+		cfg.ReadyPath,
+		cfg.VersionPath,
+		cfg.InfoPath,
+		cfg.ConfigPath,
+		cfg.ServicePoolPath,
+		cfg.OpenAPIPath,
+	} {
+		if path == "/debug/pprof" || strings.HasPrefix(path, "/debug/pprof/") {
+			return fmt.Errorf("%w: %q conflicts with the pprof subtree", ErrManagerInvalidPath, path)
+		}
+	}
+
+	return nil
+}
+
 func isExternalListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -689,11 +895,15 @@ func sanitizeValue(key string, val any) any {
 }
 
 func (m *Manager) sanitizedConfig() any {
-	if m.cfgVar == nil {
+	m.RLock()
+	cfgVar := m.cfgVar
+	m.RUnlock()
+
+	if cfgVar == nil {
 		return nil
 	}
 
-	raw, err := json.Marshal(m.cfgVar)
+	raw, err := json.Marshal(cfgVar)
 	if err != nil {
 		return map[string]any{errorField: "config marshal failed"}
 	}
@@ -834,19 +1044,34 @@ func runCheck(ctx context.Context, timeout time.Duration, check func(context.Con
 	}
 }
 
-// collectComponentHealth returns a real-time component probe.
+// collectComponentHealth returns a component probe.
 //
 // /health and /ready are unauthenticated and each probe fans out to 10
 // goroutines issuing up to 6 backend pings, so concurrent scrapes (an
-// orchestrator, a k8s probe, a load balancer and a human with curl all
+// orchestrator, a container probe, a load balancer and a human with curl all
 // hitting it at once) used to multiply that fan-out. Concurrent callers
-// now share a single in-flight pass.
+// share a single in-flight pass.
 //
-// The result is deliberately NOT cached: a caller that arrives after the
-// previous pass finished gets its own fresh probe, so readiness reports
-// real state rather than a value up to a TTL old. Deduplication is
-// therefore strictly a same-instant collapse, never a staleness window.
+// The result is cached only when ManagerConfig.HealthCacheTTL is positive.
+// The default (0) keeps the historical fresh-probe behavior: a caller that
+// arrives after the previous pass finished gets its own probe, so readiness
+// reports real state rather than a value up to a TTL old. The cache and the
+// singleflight collapse are independent; enabling the cache does not turn
+// deduplication into a staleness window by itself.
 func (m *Manager) collectComponentHealth(reqCtx context.Context) []componentHealth {
+	ttl := m.healthCacheTTL()
+
+	if ttl > 0 {
+		m.healthCacheMu.Lock()
+		if time.Now().Before(m.healthCacheUntil) {
+			components := append([]componentHealth(nil), m.healthCacheComponents...)
+			m.healthCacheMu.Unlock()
+
+			return components
+		}
+		m.healthCacheMu.Unlock()
+	}
+
 	// singleflight shares the first caller's result with the others, so the
 	// leader's context would otherwise govern the probes for every waiter.
 	//
@@ -864,7 +1089,25 @@ func (m *Manager) collectComponentHealth(reqCtx context.Context) []componentHeal
 
 	components, _ := res.([]componentHealth)
 
+	if ttl > 0 {
+		m.healthCacheMu.Lock()
+		m.healthCacheUntil = time.Now().Add(ttl)
+		m.healthCacheComponents = append([]componentHealth(nil), components...)
+		m.healthCacheMu.Unlock()
+	}
+
 	return components
+}
+
+func (m *Manager) healthCacheTTL() time.Duration {
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.config == nil || m.config.HealthCacheTTL <= 0 {
+		return 0
+	}
+
+	return time.Duration(m.config.HealthCacheTTL) * time.Second
 }
 
 // sortedInstanceNames returns the map keys in sorted order, so /health and
@@ -978,6 +1221,15 @@ func (m *Manager) probeComponents(reqCtx context.Context) []componentHealth {
 
 			return true, !mc.IsConnected()
 		}},
+	}
+
+	customProbes := snapshotInfraProbes()
+	for _, name := range sortedInstanceNames(customProbes) {
+		probe := customProbes[name]
+		defs = append(defs, checkDef{
+			name: name,
+			ping: probe,
+		})
 	}
 
 	// Named instances. The default alias is also in its component's snapshot,
@@ -1289,7 +1541,28 @@ func (m *Manager) servicePool() http.Handler {
 
 /* }}} */
 
-var managerApp *Manager
+var (
+	// managerApp is the running manager, if any. It is guarded because a
+	// reload may read it while shutdown clears it.
+	managerApp   *Manager
+	managerAppMu sync.RWMutex
+)
+
+// currentManager returns the running manager, or nil.
+func currentManager() *Manager {
+	managerAppMu.RLock()
+	defer managerAppMu.RUnlock()
+
+	return managerApp
+}
+
+// setManagerApp publishes or clears the running manager.
+func setManagerApp(m *Manager) {
+	managerAppMu.Lock()
+	defer managerAppMu.Unlock()
+
+	managerApp = m
+}
 
 /*
  * Local variables:

@@ -58,6 +58,218 @@ func writeTempIn(t *testing.T, dir, name, body string) {
 	writeFile(t, filepath.Join(dir, name), body)
 }
 
+// TestGenerateModelDialectTemplates pins the SQL every --dialect branch
+// renders. A branch that falls through to postgres writes a migration for the
+// wrong database, and that only fails later, against a real server.
+func TestGenerateModelDialectTemplates(t *testing.T) {
+	for _, tc := range []struct {
+		dialect   string
+		args      []string
+		want      []string
+		notWant   []string
+		modelWant []string
+		modelBan  []string
+	}{
+		{
+			dialect: "postgres",
+			args:    []string{"model", "thing"},
+			want: []string{
+				`"id" UUID PRIMARY KEY`,
+				`"name" TEXT NOT NULL`,
+				"TIMESTAMPTZ",
+				"CREATE INDEX IF NOT EXISTS",
+			},
+			notWant:   []string{"uuid_generate_v4", "CHAR(36)", "DATETIME(6)", "SYSUTCDATETIME()"},
+			modelWant: []string{"type:uuid", "EnsureID()", "Column(index.column).IfNotExists().Exec(ctx)"},
+			modelBan:  []string{"default:uuid_generate_v4"},
+		},
+		{
+			dialect: "mysql",
+			args:    []string{"model", "thing", "--dialect", "mysql"},
+			want: []string{
+				"`id` CHAR(36) PRIMARY KEY",
+				"`name` VARCHAR(255) NOT NULL",
+				"DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+			},
+			notWant:   []string{"uuid_generate_v4", "CREATE INDEX IF NOT EXISTS", "TIMESTAMPTZ"},
+			modelWant: []string{"type:char(36)", "type:varchar(255)", "`thing`.`name`", "EnsureID()", "NewCreateTable().Model((*Thing)(nil)).IfNotExists()", "Column(index.column).Exec(ctx)"},
+			modelBan:  []string{"default:uuid_generate_v4"},
+		},
+		{
+			dialect: "sqlite",
+			args:    []string{"model", "thing", "--dialect", "sqlite"},
+			want: []string{
+				`"id" TEXT PRIMARY KEY`,
+				`"created_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`,
+				"CREATE INDEX IF NOT EXISTS",
+			},
+			notWant:   []string{"uuid_generate_v4", "CHAR(36)", "UNIQUEIDENTIFIER"},
+			modelWant: []string{"type:text", "EnsureID()", "Column(index.column).IfNotExists().Exec(ctx)"},
+			modelBan:  []string{"default:uuid_generate_v4"},
+		},
+		{
+			dialect: "mssql",
+			args:    []string{"model", "thing", "--dialect", "mssql"},
+			want: []string{
+				`"id" UNIQUEIDENTIFIER PRIMARY KEY`,
+				`"name" NVARCHAR(255) NOT NULL`,
+				`"created_at" DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()`,
+			},
+			notWant:   []string{"uuid_generate_v4", "NEWID", "IF NOT EXISTS", "CHAR(36)"},
+			modelWant: []string{"type:uniqueidentifier", "type:nvarchar(255)", "EnsureID()", "Column(index.column).Exec(ctx)"},
+			modelBan:  []string{"default:uuid_generate_v4"},
+		},
+		{
+			dialect: "dameng",
+			args:    []string{"model", "thing", "--dialect", "dameng"},
+			want: []string{
+				`"id" VARCHAR(36) PRIMARY KEY`,
+				`"name" VARCHAR(255) NOT NULL`,
+				`"created_at" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP`,
+			},
+			notWant:   []string{"uuid_generate_v4", "TIMESTAMPTZ", " CHAR(36)"},
+			modelWant: []string{"type:varchar(36)", "type:varchar(255)", "EnsureID()", "Column(index.column).Exec(ctx)"},
+			modelBan:  []string{"default:uuid_generate_v4"},
+		},
+	} {
+		t.Run(tc.dialect, func(t *testing.T) {
+			dir := scaffoldProjectDir(t, "dialect"+tc.dialect, "--http", "--fiber=false", "--no-grpc")
+			runGenerate(t, dir, tc.args...)
+
+			up := readMigrationFile(t, dir, ".up.sql")
+			if !strings.Contains(up, tc.dialect) && tc.dialect != "postgres" {
+				t.Errorf("up migration does not name its dialect %q:\n%s", tc.dialect, up)
+			}
+
+			// Assertions run on the statements alone: the comments name the
+			// unsupported syntax they explain ("MySQL has no CREATE INDEX IF
+			// NOT EXISTS"), which would otherwise fail its own check.
+			statements := sqlStatements(up)
+
+			for _, want := range tc.want {
+				if !strings.Contains(statements, want) {
+					t.Errorf("%s up migration missing %q:\n%s", tc.dialect, want, up)
+				}
+			}
+
+			modelSrc := readFile(t, filepath.Join(dir, "model", "thing.go"))
+			for _, want := range tc.modelWant {
+				if !strings.Contains(modelSrc, want) {
+					t.Errorf("%s model missing %q:\n%s", tc.dialect, want, modelSrc)
+				}
+			}
+
+			for _, banned := range tc.modelBan {
+				if strings.Contains(modelSrc, banned) {
+					t.Errorf("%s model still contains %q:\n%s", tc.dialect, banned, modelSrc)
+				}
+			}
+
+			for _, unwanted := range tc.notWant {
+				if strings.Contains(statements, unwanted) {
+					t.Errorf("%s up migration contains %q:\n%s", tc.dialect, unwanted, up)
+				}
+			}
+
+			down := readMigrationFile(t, dir, ".down.sql")
+			if !strings.Contains(down, "DROP TABLE IF EXISTS") {
+				t.Errorf("%s down migration does not drop the table:\n%s", tc.dialect, down)
+			}
+
+			// MySQL only treats an identifier as quoted with backticks here;
+			// with ANSI_QUOTES off a "table" is a string literal and the
+			// statement is a syntax error.
+			table := "thing"
+			wantDown := `DROP TABLE IF EXISTS "` + table + `";`
+			if tc.dialect == "mysql" {
+				wantDown = "DROP TABLE IF EXISTS `" + table + "`;"
+			}
+
+			if !strings.Contains(down, wantDown) {
+				t.Errorf("%s down migration missing %q:\n%s", tc.dialect, wantDown, down)
+			}
+		})
+	}
+}
+
+// sqlStatements drops `--` comment lines so an assertion about the rendered
+// SQL is not satisfied or broken by the prose explaining it.
+func sqlStatements(body string) string {
+	var out strings.Builder
+
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+
+		out.WriteString(line)
+		out.WriteString("\n")
+	}
+
+	return out.String()
+}
+
+// readMigrationFile returns the one up (or down) SQL file generate model wrote.
+func readMigrationFile(t *testing.T, dir, suffix string) string {
+	t.Helper()
+
+	matches, err := filepath.Glob(filepath.Join(dir, "migrations", "*_thing"+suffix))
+	if err != nil {
+		t.Fatalf("glob migrations: %v", err)
+	}
+
+	if len(matches) != 1 {
+		t.Fatalf("found %d *%s files, want 1", len(matches), suffix)
+	}
+
+	return readFile(t, matches[0])
+}
+
+// TestGenerateModelRejectsUnknownDialect: an unsupported --dialect must fail
+// before anything is written. Rendering a migration for a database the project
+// does not use is a silent corruption the user only notices at `migrate up`.
+func TestGenerateModelRejectsUnknownDialect(t *testing.T) {
+	dir := scaffoldProjectDir(t, "baddialect", "--http", "--fiber=false", "--no-grpc")
+
+	out, code := runGenerateRaw(t, dir, "model", "train", "--dialect", "oracle")
+	if code == 0 {
+		t.Fatal("an unknown dialect must be rejected")
+	}
+
+	for _, want := range []string{"unknown dialect", "postgres", "dameng"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("error does not mention %q:\n%s", want, out)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "model", "train.go")); err == nil {
+		t.Error("a rejected dialect must not write the model")
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dir, "migrations"))
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".sql") {
+			t.Errorf("a rejected dialect wrote %s", entry.Name())
+		}
+	}
+}
+
+// TestGenerateModelDialectIsCaseInsensitive keeps --dialect friendly to the
+// spelling used in config.json, which is upper case for some drivers.
+func TestGenerateModelDialectIsCaseInsensitive(t *testing.T) {
+	dir := scaffoldProjectDir(t, "dialectcase", "--http", "--fiber=false", "--no-grpc")
+	runGenerate(t, dir, "model", "thing", "--dialect", "MySQL")
+
+	up := readMigrationFile(t, dir, ".up.sql")
+	if !strings.Contains(up, "CHAR(36) PRIMARY KEY") {
+		t.Errorf("--dialect MySQL did not render MySQL SQL:\n%s", up)
+	}
+}
+
 // TestGenerateModelWiresProject drills the whole command: the three resource
 // files, the bun config block, and every main.go change. The second run with
 // --force pins the repeat semantics: resource files are rewritten, aggregated
@@ -70,6 +282,22 @@ func TestGenerateModelWiresProject(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Errorf("missing %s: %v", name, err)
 		}
+	}
+
+	migrations, err := os.ReadDir(filepath.Join(dir, "migrations"))
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+
+	sqlFiles := 0
+	for _, entry := range migrations {
+		if strings.HasSuffix(entry.Name(), ".sql") {
+			sqlFiles++
+		}
+	}
+
+	if sqlFiles != 2 {
+		t.Errorf("migrations = %d SQL files, want an up/down pair", sqlFiles)
 	}
 
 	cfg := readJSON(t, filepath.Join(dir, "config.json"))

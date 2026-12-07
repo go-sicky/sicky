@@ -5,5 +5,11 @@ RUN apk update && apk upgrade && apk add --no-cache tzdata && echo "Asia/Shangha
 
 ADD bin/* /opt/sicky/
 WORKDIR /opt/sicky
-EXPOSE 9980
+{{if .WithFiber}}EXPOSE 3000
+{{end}}{{if .WithGRPC}}EXPOSE 44945
+{{end}}{{if .WithHTTP}}EXPOSE 9980
+{{end}}# The generated config binds business servers to loopback. In a container,
+# mount a config that sets server.<protocol>.address to "0.0.0.0:<port>",
+# otherwise the published ports are unreachable. The manager also binds
+# loopback; set manager.address plus auth_token only if it must be exposed.
 CMD [ "/opt/sicky/svc" ]

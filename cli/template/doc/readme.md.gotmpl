@@ -38,14 +38,27 @@ generates a default login:
 "app": {
     "admin_username": "",
     "admin_password": "",
+    "admin_password_hash": "",
+    "session_secret": "",
+    "session_ttl": "24h",
     "general_token": ""
 }
 ```
 
-`POST /auth/login` answers 401 until `app.admin_username` and
-`app.admin_password` are both set. `app.general_token` is an alternative bearer
-token accepted by `validateSession`; leave it empty to disable that path.
-Never commit real credentials.
+`POST /auth/login` answers 401 until `app.admin_username` and either
+`app.admin_password_hash` or `app.admin_password` are set. Prefer the bcrypt
+hash:
+
+```bash
+sicky config hash-password < /path/to/password-file
+```
+
+`app.admin_password` is the development-only plaintext fallback. `session_secret`
+signs the stateless JWT access tokens; when it is empty the service generates an
+ephemeral secret and logs a warning, so sessions stop working after a restart.
+`app.general_token` is an alternative bearer token accepted by
+`validateSession`; leave it empty to disable that path. Never commit real
+credentials.
 
 {{end}}{{if .Models}}### Database
 
@@ -63,18 +76,25 @@ carries a placeholder DSN that must be replaced before the service starts:
 }
 ```
 
-`--initdb` creates the PostgreSQL `uuid-ossp` extension and every generated
-model's table, then exits without serving:
+The generated `migrations/` directory holds versioned up/down SQL files.
+Apply them with the CLI (it reads the same `sicky.infra.bun` block and does not
+start the servers):
 
 ```bash
-./bin/svc --initdb
+sicky migrate up
+sicky migrate status
+sicky migrate down
+sicky migrate create add_users
 ```
 
-Generated models use the standard library `uuid` package and default their
-`id` column to `uuid_generate_v4()`. That function is part of PostgreSQL's
-`uuid-ossp` extension; on any other driver remove
-`default:uuid_generate_v4()` from the model's `ID` field. `Create` assigns an
-ID in Go when it is nil.
+`--initdb` remains as a development convenience: it creates every generated
+model's table, then exits without serving. Do not use it as a production
+migration strategy; use `sicky migrate`.
+
+Generated models use the standard library `uuid` package; `Create` calls
+`EnsureID`, which assigns a new UUID in Go when the field is nil. There is no
+database-specific UUID default, so the same model works with every Bun dialect
+and the generated migration pair follows the same convention.
 
 {{end}}## Adding a Resource
 
@@ -86,8 +106,9 @@ sicky generate model <name>
 ```
 
 The wiring adds `sicky.infra.bun`, `MustInfra`, the `--initdb` flag, the
-`InitDB` calls and the handler registration. Pass `--no-wire` to write only the
-files; re-running against an existing resource fails before writing anything
+`InitDB` calls, a timestamped migration pair and the handler registration. Pass
+`--no-wire` to write only the files; re-running against an existing resource
+fails before writing anything
 unless `--force` is given.
 {{else}}Handlers live in `handler/`. Add one with:
 
@@ -128,7 +149,7 @@ make push
   config.json              # Default runtime configuration
 {{if eq .Type "standard"}}  app/                     # Application-level configuration
     config.go
-{{if .WithAuth}}    session.go             # In-memory access-token sessions
+{{if .WithAuth}}    session.go             # JWT access-token issue/verify + logout revocation
 {{end}}{{if or .WithHTTP .WithFiber .WithGRPC}}  handler/
 {{if .WithHTTP}}    http.go                # ping{{if .WithAuth}} and the auth middleware{{end}}
 {{if .WithAuth}}    auth.http.go           # login / logout

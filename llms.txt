@@ -1,0 +1,66 @@
+# Go-Sicky
+
+Go-Sicky is a modular Go framework for microservices and networked services:
+HTTP (Fiber and net/http/bunrouter), gRPC, TCP, UDP and WebSocket servers;
+clients; brokers (NATS/JetStream/NSQ); registries (Consul/Redis/Local);
+infra drivers (Bun SQL, Redis, Mongo, Elasticsearch, ClickHouse, Badger,
+Ristretto, NATS, MQTT, S3); OpenTelemetry tracing; Prometheus metrics; a
+loopback Manager; JWT auth; resilience adapters; code-first OpenAPI; and an
+official-SDK MCP server.
+
+## Start here
+
+- `AGENTS.md` — the AI-agent guide: architecture, invariants, conventions,
+  historical decision log. Read it before editing.
+- `docs/README.md` — the human documentation index.
+- `docs/security.md` — network exposure, headers, uploads, auth boundaries.
+- `docs/auth.md` — JWT signer/verifier and HTTP/Fiber/gRPC middleware.
+- `docs/resilience.md` — limiters, breakers, retries, bulkheads and adapters.
+- `docs/migrations.md` — SQL/Go migrations and the dialect matrix.
+- `docs/cli.md` — command and flag reference.
+- `docs/config.md` — configuration keys, environment variables and reload.
+- `docs/limitations.md` — deliberate boundaries and known gaps.
+- `docs/reload.md` — SIGHUP/file-watch configuration reload.
+- `docs/openapi.md` — code-first OpenAPI and request validation.
+- `docs/mcp.md` — official-SDK MCP server, transports, HTTP guard, annotations.
+- `docs/metrics.md` — every `sicky_*` metric.
+- `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
+
+## Build and verify
+
+```sh
+make hook-install   # once per clone
+make verify         # fmt-check, vet, lint, build, race
+make full           # adds tidy-check, vuln, cover
+make help           # all targets
+```
+
+There is no CI; `make verify` is the per-commit gate.
+
+## Layout
+
+- `sicky.go`, `config.go`, `manager.go`, `options.go`, `reload.go` — orchestrator,
+  configuration, Manager, lifecycle, reload.
+- `server/` — Server interface + Fiber, gRPC, net/http, TCP, UDP, WebSocket.
+- `client/` — Client interface + gRPC, HTTP, TCP, UDP (raw `Conn()` only).
+- `infra/` — flat drivers with `Init*`/`Get*`/`Shutdown*`.
+- `registry/`, `broker/`, `job/`, `runner/`, `tracer/`, `metrics/`, `logger/`.
+- `auth/jwt/` — JWT signer/verifier and middleware.
+- `resilience/` — primitives and HTTP/Fiber/gRPC adapters.
+- `openapi/` — code-first OpenAPI registry and validation.
+- `service/mcp/` — official-SDK MCP server (`SDKServer`), JWT auth and per-tool scopes.
+- `migrate/` — Bun migration runner (SQL + Go).
+- `cli/`, `cmd/sicky/` — CLI and scaffolding.
+- `internal/leakcheck` — shared goleak policy.
+
+## Invariants worth remembering
+
+- The Manager binds loopback by default; external binds are explicit.
+- CORS is deny-by-default; `*` with credentials is rejected.
+- Uploads have no built-in authentication.
+- `server.New` is fatal on an unresolvable address; `NewWithError` is optional.
+- Infra `Init*` is first-wins; readers use `Get*()`.
+- Reload applies only the documented reloadable subset; failures keep the old
+  config.
+- MCP is the official SDK only; there is no hand-written protocol path.
+- No orchestrator-native discovery backend and no external log broker.

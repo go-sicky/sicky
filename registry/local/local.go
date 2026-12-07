@@ -256,10 +256,18 @@ func (rg *Local) Deregister(id uuid.UUID) (err error) {
 }
 
 // CheckInstance checks instance liveness.
+//
+// A registration whose file has outlived StaleAfter is reported as missing:
+// it is not discoverable any more, and widening the metric label set with a
+// separate "stale" value would change series every dashboard already reads.
 func (rg *Local) CheckInstance(id uuid.UUID) bool {
 	file := filepath.Join(rg.config.RegistryFilePath, id.String()+".json")
-	_, err := os.Stat(file)
-	ok := err == nil
+
+	ok := false
+	if fi, err := os.Stat(file); err == nil {
+		ok = !rg.staleSince(fi.ModTime())
+	}
+
 	result := "ok"
 	if !ok {
 		result = "missing"
@@ -270,7 +278,43 @@ func (rg *Local) CheckInstance(id uuid.UUID) bool {
 	return ok
 }
 
-// Load loads persisted state.
+// staleSince reports whether mod is older than StaleAfter. A zero (or
+// negative, which Validate refuses) StaleAfter disables the check, keeping
+// the historical behavior where a registration never expires.
+func (rg *Local) staleSince(mod time.Time) bool {
+	after := rg.config.StaleAfter
+	if after <= 0 {
+		return false
+	}
+
+	return time.Since(mod) > after
+}
+
+// isStaleFile reports whether a directory entry is past StaleAfter. An
+// unreadable timestamp is not evidence of staleness: the entry is kept and
+// the read path reports the error instead, so a transient stat failure
+// cannot evict a live instance from discovery.
+func (rg *Local) isStaleFile(file fs.DirEntry) bool {
+	if rg.config.StaleAfter <= 0 {
+		return false
+	}
+
+	info, err := file.Info()
+	if err != nil {
+		rg.options.Logger.WarnContext(
+			rg.ctx,
+			"stat registry file failed",
+			"registry", rg.String(),
+			"file", file.Name(),
+			"error", err.Error(),
+		)
+
+		return false
+	}
+
+	return rg.staleSince(info.ModTime())
+}
+
 // readInstanceFile reads one registry file under a hard size cap: the
 // watcher loads every *.json in the directory, and an unbounded read
 // would let a single planted file exhaust memory.
@@ -297,6 +341,9 @@ func readInstanceFile(path string) ([]byte, error) {
 	return data, nil
 }
 
+// Load loads persisted state, skipping symlinked, unreadable, corrupt and
+// stale registrations: a caller must never receive an endpoint that stopped
+// refreshing itself.
 func (rg *Local) Load() (instances []*registry.Instance, err error) {
 	start := time.Now()
 	defer func() {
@@ -328,6 +375,20 @@ func (rg *Local) Load() (instances []*registry.Instance, err error) {
 				rg.Context(),
 				"skipping symlinked registry file",
 				"file", file.Name(),
+			)
+
+			continue
+		}
+
+		// A registration past StaleAfter is not refreshed by anything, so
+		// it describes an instance that stopped writing: skip it instead of
+		// handing a dead endpoint to every client that loads the pool.
+		if rg.isStaleFile(file) {
+			rg.options.Logger.DebugContext(
+				rg.Context(),
+				"skipping stale registry file",
+				"file", file.Name(),
+				"stale_after", rg.config.StaleAfter.String(),
 			)
 
 			continue
@@ -449,6 +510,9 @@ func (rg *Local) Stop() error {
 	return nil
 }
 
+// cleanupStaleFiles removes registrations at startup. A positive StaleAfter
+// bounds the removal to files older than that threshold; a zero one removes
+// every <uuid>.json, which is what CleanupOnStart always did.
 func (rg *Local) cleanupStaleFiles() {
 	dir := rg.config.RegistryFilePath
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -478,6 +542,13 @@ func (rg *Local) cleanupStaleFiles() {
 		// directory never causes collateral deletes.
 		base := file.Name()[:len(file.Name())-len(".json")]
 		if _, err := uuid.Parse(base); err != nil {
+			continue
+		}
+
+		// With a threshold configured, only registrations past it are
+		// removed; without one, every uuid-named registration is removed on
+		// start (the historical behavior).
+		if rg.config.StaleAfter > 0 && !rg.isStaleFile(file) {
 			continue
 		}
 

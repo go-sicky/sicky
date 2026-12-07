@@ -55,7 +55,7 @@ endpoint, limits and security model.
 Every `Call()` returns `client.ErrClientNotImplemented` and bumps no
 metric. Real counts come from gRPC `Invoke` + stream opens and HTTP `Do`.
 The TCP/UDP clients dial real connections but expose no instrumented RPC
-surface; `client/websocket` is still a stub.
+surface.
 
 ## Broker (nats / jetstream / nsq)
 
@@ -117,12 +117,33 @@ latency). Elastic records `ping`, S3 records `head_bucket` (both fire on
 operations through them should call `metrics.ObserveInfraOp` (helpers are
 exported for this). `uri/url/dsn` must NEVER enter labels.
 
+## Resilience adapters
+
+| Metric | Labels |
+|---|---|
+| `sicky_resilience_decisions_total` | `primitive` (limit/breaker/bulkhead/retry), `result` (allow/reject/success/failure/retry) |
+| `sicky_resilience_duration_seconds` | `primitive` |
+
+Both are opt-in: they only move when an adapter from `resilience` is mounted.
+
+## MCP tools
+
+| Metric | Labels |
+|---|---|
+| `sicky_mcp_tool_calls_total` | `tool,result=ok/error/panic` |
+| `sicky_mcp_tool_duration_seconds` | `tool` |
+
+Recorded by `SDKServer.callTool` via `metrics.ObserveMCPTool`. `tool` is the
+registered tool name, never a request value, so cardinality is bounded by the
+handler set. A handler panic is counted before it is re-raised. There is no
+session gauge: the SDK exposes no session hook.
+
 ## Manager / orchestrator
 
 | Metric | Labels |
 |---|---|
 | `sicky_manager_health_check_duration_seconds` | `component` (6 probed infra components + named instances + business checkers) |
-| `sicky_config_reloads_total` | `result` (SIGHUP wrappers) |
+| `sicky_config_reloads_total` | `result` (framework reload pass + SIGHUP wrappers) |
 | `sicky_service_starts_total` | `service,result` |
 
 Plus the standard `build_info`, `go_*`, `process_*` collectors and the two

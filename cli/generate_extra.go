@@ -16,7 +16,7 @@ import (
 
 var (
 	extraServers = []string{"fiber", "http", "grpc", "tcp", "udp", "websocket"}
-	extraClients = []string{"http", "grpc", "tcp", "udp", "websocket"}
+	extraClients = []string{"http", "grpc", "tcp", "udp"}
 	extraBrokers = []string{"nats", "jetstream", "nsq"}
 	extraJobs    = []string{"cron", "ticker"}
 )
@@ -404,50 +404,6 @@ func generateDockerFiles(args []string) int {
 	}
 
 	return writeGuard(filepath.Join(dir, ".dockerignore"), ignore, gf, "docker")
-}
-
-func generateK8sFiles(args []string) int {
-	fs, gf, err := parseGenerateFlags("generate k8s", args)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "sicky generate k8s: %s\n", err.Error())
-
-		return 1
-	}
-
-	name := detectProjectName()
-	if fs.NArg() >= 1 {
-		name = fs.Arg(0)
-	}
-
-	// The name is interpolated into raw YAML at five points below, and
-	// writeGuard only checks the output path, never the content. A
-	// newline in the name would therefore inject arbitrary manifest
-	// keys (hostNetwork, a foreign image) into a deployment.yaml that a
-	// later `kubectl apply -f` runs. Every other generator validates
-	// the name before templating; this one had to as well.
-	if code := requireName("k8s", name); code != 0 {
-		return code
-	}
-
-	dir := gf.output
-	if dir == "" {
-		dir = "deploy"
-	}
-
-	deploy := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: " + name + "\n" +
-		"spec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: " + name + "\n" +
-		"  template:\n    metadata:\n      labels:\n        app: " + name + "\n" +
-		"    spec:\n      containers:\n      - name: svc\n" +
-		"        image: " + name + ":latest\n        ports:\n        - containerPort: 3000\n" +
-		"        - containerPort: 8888\n"
-	svc := "apiVersion: v1\nkind: Service\nmetadata:\n  name: " + name + "\n" +
-		"spec:\n  selector:\n    app: " + name + "\n  ports:\n  - name: http\n    port: 3000\n" +
-		"  - name: manager\n    port: 8888\n"
-	if rc := writeGuard(filepath.Join(dir, "deployment.yaml"), deploy, gf, "k8s"); rc != 0 {
-		return rc
-	}
-
-	return writeGuard(filepath.Join(dir, "service.yaml"), svc, gf, "k8s")
 }
 
 /*

@@ -38,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sicky/sicky/server"
 	"github.com/go-sicky/sicky/server/fileserve"
 	"github.com/go-sicky/sicky/utils"
 )
@@ -162,25 +163,26 @@ type AccessLoggerConfig struct {
 
 // Config is a fiber component.
 type Config struct {
-	Network             string              `json:"network"               mapstructure:"network"               yaml:"network"`
-	Address             string              `json:"address"               mapstructure:"address"               yaml:"address"`
-	AdvertiseAddress    string              `json:"advertise_address"     mapstructure:"advertise_address"     yaml:"advertise_address"`
-	TLSCertPEM          string              `json:"tls_cert_pem"          mapstructure:"tls_cert_pem"          yaml:"tls_cert_pem"`
-	TLSKeyPEM           string              `json:"tls_key_pem"           mapstructure:"tls_key_pem"           yaml:"tls_key_pem"`
-	StrictRouting       bool                `json:"strict_routing"        mapstructure:"strict_routing"        yaml:"strict_routing"`
-	CaseSensitive       bool                `json:"case_sensitive"        mapstructure:"case_sensitive"        yaml:"case_sensitive"`
-	Etag                bool                `json:"etag"                  mapstructure:"etag"                  yaml:"etag"`
-	BodyLimit           int                 `json:"body_limit"            mapstructure:"body_limit"            yaml:"body_limit"`
-	Concurrency         int                 `json:"concurrency"           mapstructure:"concurrency"           yaml:"concurrency"`
-	ReadBufferSize      int                 `json:"read_buffer_size"      mapstructure:"read_buffer_size"      yaml:"read_buffer_size"`
-	WriteBufferSize     int                 `json:"write_buffer_size"     mapstructure:"write_buffer_size"     yaml:"write_buffer_size"`
-	DisableKeepAlive    bool                `json:"disable_keep_alive"    mapstructure:"disable_keep_alive"    yaml:"disable_keep_alive"`
-	EnableSwagger       bool                `json:"enable_swagger"        mapstructure:"enable_swagger"        yaml:"enable_swagger"`
-	SwaggerPageTitle    string              `json:"swagger_page_title"    mapstructure:"swagger_page_title"    yaml:"swagger_page_title"`
-	SwaggerValidatorURL string              `json:"swagger_validator_url" mapstructure:"swagger_validator_url" yaml:"swagger_validator_url"`
-	EnableStackTrace    bool                `json:"enable_stack_trace"    mapstructure:"enable_stack_trace"    yaml:"enable_stack_trace"`
-	AccessLogger        *AccessLoggerConfig `json:"access_logger"         mapstructure:"access_logger"         yaml:"access_logger"`
-	CORS                *CORSConfig         `json:"cors"                  mapstructure:"cors"                  yaml:"cors"`
+	Network             string                        `json:"network"               mapstructure:"network"               yaml:"network"`
+	Address             string                        `json:"address"               mapstructure:"address"               yaml:"address"`
+	AdvertiseAddress    string                        `json:"advertise_address"     mapstructure:"advertise_address"     yaml:"advertise_address"`
+	TLSCertPEM          string                        `json:"tls_cert_pem"          mapstructure:"tls_cert_pem"          yaml:"tls_cert_pem"`
+	TLSKeyPEM           string                        `json:"tls_key_pem"           mapstructure:"tls_key_pem"           yaml:"tls_key_pem"`
+	StrictRouting       bool                          `json:"strict_routing"        mapstructure:"strict_routing"        yaml:"strict_routing"`
+	CaseSensitive       bool                          `json:"case_sensitive"        mapstructure:"case_sensitive"        yaml:"case_sensitive"`
+	Etag                bool                          `json:"etag"                  mapstructure:"etag"                  yaml:"etag"`
+	BodyLimit           int                           `json:"body_limit"            mapstructure:"body_limit"            yaml:"body_limit"`
+	Concurrency         int                           `json:"concurrency"           mapstructure:"concurrency"           yaml:"concurrency"`
+	ReadBufferSize      int                           `json:"read_buffer_size"      mapstructure:"read_buffer_size"      yaml:"read_buffer_size"`
+	WriteBufferSize     int                           `json:"write_buffer_size"     mapstructure:"write_buffer_size"     yaml:"write_buffer_size"`
+	DisableKeepAlive    bool                          `json:"disable_keep_alive"    mapstructure:"disable_keep_alive"    yaml:"disable_keep_alive"`
+	EnableSwagger       bool                          `json:"enable_swagger"        mapstructure:"enable_swagger"        yaml:"enable_swagger"`
+	SwaggerPageTitle    string                        `json:"swagger_page_title"    mapstructure:"swagger_page_title"    yaml:"swagger_page_title"`
+	SwaggerValidatorURL string                        `json:"swagger_validator_url" mapstructure:"swagger_validator_url" yaml:"swagger_validator_url"`
+	EnableStackTrace    bool                          `json:"enable_stack_trace"    mapstructure:"enable_stack_trace"    yaml:"enable_stack_trace"`
+	AccessLogger        *AccessLoggerConfig           `json:"access_logger"         mapstructure:"access_logger"         yaml:"access_logger"`
+	CORS                *CORSConfig                   `json:"cors"                  mapstructure:"cors"                  yaml:"cors"`
+	SecurityHeaders     *server.SecurityHeadersConfig `json:"security_headers"      mapstructure:"security_headers"      yaml:"security_headers"`
 	// Timeouts guard against Slowloris / slow-read / slow-write DoS.
 	// Zero values fall back to the defaults above; negatives are clamped.
 	ReadTimeout  time.Duration `json:"read_timeout"  mapstructure:"read_timeout"  yaml:"read_timeout"`
@@ -501,6 +503,10 @@ func (c *Config) Ensure() *Config {
 	}
 
 	c.CORS.Ensure()
+
+	if c.SecurityHeaders != nil {
+		c.SecurityHeaders = c.SecurityHeaders.Ensure()
+	}
 
 	// Non-positive fills the 4MB default; this version offers no opt-out.
 	if c.BodyLimit < 0 {

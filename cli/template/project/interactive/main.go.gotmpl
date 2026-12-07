@@ -32,7 +32,7 @@ func main() {
 			Context:   ctx,
 		},
 	); err != nil {
-		if errors.Is(err, sicky.ErrVersionShown) {
+		if errors.Is(err, sicky.ErrVersionShown) || errors.Is(err, sicky.ErrHelpShown) {
 			return
 		}
 

@@ -16,9 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/spf13/pflag"
 )
@@ -36,6 +38,7 @@ func generateModel(args []string) int {
 	output := fs.StringP("output", "o", "", "Project directory (default: current directory)")
 	force := fs.Bool("force", false, "Overwrite existing model files")
 	noWire := fs.Bool("no-wire", false, "Write files only; do not edit config.json or main.go")
+	dialectFlag := fs.String("dialect", "postgres", "SQL dialect of the generated migration: postgres, mysql, sqlite, mssql, dameng")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintf(os.Stderr, "sicky generate model: %s\n", err.Error())
 
@@ -44,13 +47,22 @@ func generateModel(args []string) int {
 
 	if fs.NArg() < 1 {
 		fmt.Fprintln(os.Stderr, "sicky generate model: missing model name")
-		fmt.Fprintln(os.Stderr, "Usage: sicky generate model <name> [--output <dir>] [--force] [--no-wire]")
+		fmt.Fprintln(os.Stderr, "Usage: sicky generate model <name> [--output <dir>] [--force] [--no-wire] [--dialect <name>]")
 
 		return 1
 	}
 
 	if fs.NArg() > 1 {
 		fmt.Fprintf(os.Stderr, "sicky generate model: unexpected argument %q\n", fs.Arg(1))
+
+		return 1
+	}
+
+	// The dialect is checked before the first stat or mkdir: an unsupported
+	// value must leave the project untouched rather than fail halfway through.
+	dialect, err := normalizeDialect(*dialectFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sicky generate model: %s\n", err.Error())
 
 		return 1
 	}
@@ -141,12 +153,14 @@ func generateModel(args []string) int {
 	// process working directory, so --output files describe the project they
 	// land in.
 	gc := &generateContext{
-		Name:         spec.Name,
-		ExportedName: spec.ExportedName,
-		Module:       module,
-		Table:        spec.Table,
-		WithAuth:     handlerHasValidateSession(filepath.Join(dir, "handler", "http.go")),
-		Root:         dir,
+		Name:                spec.Name,
+		ExportedName:        spec.ExportedName,
+		Module:              module,
+		Table:               spec.Table,
+		Dialect:             dialect,
+		WithAuth:            handlerHasValidateSession(filepath.Join(dir, "handler", "http.go")),
+		dialectTemplateData: dialectTemplate(dialect, spec.Table),
+		Root:                dir,
 	}
 	fillGenerateIdentity(gc)
 
@@ -214,7 +228,7 @@ func generateModel(args []string) int {
 	}
 
 	// Apply. Every expected failure was caught above; what remains is I/O.
-	for _, sub := range []string{"model", "service"} {
+	for _, sub := range []string{"model", "service", "migrations"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			fmt.Fprintf(os.Stderr, "sicky generate model: %s\n", err.Error())
 
@@ -286,9 +300,32 @@ type modelResource struct {
 	brief    string
 }
 
+// dialectNames lists the SQL dialects the entity migration templates render.
+// It is the single source for --dialect validation and the error message.
+var dialectNames = []string{"postgres", "mysql", "sqlite", "mssql", "dameng"}
+
+// normalizeDialect validates a --dialect value. An empty value keeps the
+// scaffold's default (postgres); anything outside dialectNames is rejected,
+// because the templates have no fallback branch and would otherwise render a
+// migration for the wrong database.
+func normalizeDialect(value string) (string, error) {
+	dialect := strings.ToLower(strings.TrimSpace(value))
+	if dialect == "" {
+		return "postgres", nil
+	}
+
+	if slices.Contains(dialectNames, dialect) {
+		return dialect, nil
+	}
+
+	return "", fmt.Errorf("unknown dialect %q (valid: %s)", value, strings.Join(dialectNames, ", "))
+}
+
 // modelResourceFiles names the three per-resource files in the order the
 // command reports them.
 func modelResourceFiles(dir string, spec modelSpec) []modelResource {
+	migrationName := time.Now().Format("20060102150405") + "_" + spec.Table
+
 	return []modelResource{
 		{
 			path:     filepath.Join(dir, "model", spec.Name+".go"),
@@ -304,6 +341,14 @@ func modelResourceFiles(dir string, spec modelSpec) []modelResource {
 			path:     filepath.Join(dir, "handler", spec.Name+".http.go"),
 			template: "template/entity/handler.http.go.gotmpl",
 			brief:    "This file defines the HTTP handlers for the " + spec.Name + " resource.",
+		},
+		{
+			path:     filepath.Join(dir, "migrations", migrationName+".up.sql"),
+			template: "template/entity/migration.up.sql.gotmpl",
+		},
+		{
+			path:     filepath.Join(dir, "migrations", migrationName+".down.sql"),
+			template: "template/entity/migration.down.sql.gotmpl",
 		},
 	}
 }

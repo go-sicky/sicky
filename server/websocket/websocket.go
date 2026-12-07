@@ -90,7 +90,31 @@ type WebsocketServer struct {
 }
 
 // New Websocket server.
+//
+// An unresolvable address is a startup configuration error, so the default
+// logger terminates the process. Use NewWithError when the caller needs to
+// handle that error itself.
 func New(opts *server.Options, cfg *Config) *WebsocketServer {
+	srv, err := NewWithError(opts, cfg)
+	if err != nil {
+		opts = opts.Ensure()
+		opts.Logger.Fatal(
+			"websocket server create failed",
+			"server", "websocket",
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	return srv
+}
+
+// NewWithError creates the WebSocket server and reports an unresolvable
+// address instead of exiting the process.
+func NewWithError(opts *server.Options, cfg *Config) (*WebsocketServer, error) {
 	opts = opts.Ensure()
 	cfg = cfg.Ensure()
 
@@ -103,28 +127,27 @@ func New(opts *server.Options, cfg *Config) *WebsocketServer {
 	// TCP default
 	addr, err = net.ResolveTCPAddr(cfg.Network, cfg.Address)
 	if err != nil {
-		opts.Logger.Fatal(
-			"network address resolve failed",
-			"string", cfg.Address,
-			"error", err.Error(),
-		)
-
-		return nil
+		return nil, fmt.Errorf("%w: %q: %w", server.ErrInvalidAddress, cfg.Address, err)
 	}
 
 	if cfg.AdvertiseAddress != "" {
 		advertiseAddr, err = net.ResolveTCPAddr(cfg.Network, cfg.AdvertiseAddress)
 		if err != nil {
-			opts.Logger.Fatal(
-				"advertise address resolve failed",
-				"string", cfg.AdvertiseAddress,
-				"error", err.Error(),
-			)
-
-			return nil
+			return nil, fmt.Errorf("%w: advertise %q: %w", server.ErrInvalidAddress, cfg.AdvertiseAddress, err)
 		}
 	} else {
 		advertiseAddr = addr
+	}
+
+	if server.IsWildcardAddress(cfg.Address) {
+		opts.Logger.WarnContext(
+			opts.Context,
+			"server binds to all interfaces; set a specific address for production",
+			"server", "websocket",
+			"id", opts.ID,
+			"name", opts.Name,
+			"address", cfg.Address,
+		)
 	}
 
 	srv := &WebsocketServer{
@@ -216,7 +239,7 @@ func New(opts *server.Options, cfg *Config) *WebsocketServer {
 			"server", srv.String(), "id", srv.options.ID, "name", srv.options.Name)
 	}
 
-	return srv
+	return srv, nil
 }
 
 // checkOrigin validates the Origin header of an upgrade request.

@@ -7,7 +7,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/go-sicky/sicky/service"
-	"github.com/go-sicky/sicky/service/mcp/protocol"
 )
 
 // noopHandler is the smallest Handler that compiles: registration is
@@ -17,27 +16,27 @@ type noopHandler struct{}
 func (h *noopHandler) Name() string        { return "noop" }
 func (h *noopHandler) Description() string { return "noop" }
 
-func (h *noopHandler) Tools() []protocol.Tool {
+func (h *noopHandler) Tools() []Tool {
 	return nil
 }
 
-func (h *noopHandler) CallTool(string, map[string]any) (*protocol.ToolsCallResult, error) {
+func (h *noopHandler) CallTool(string, map[string]any) (*ToolsCallResult, error) {
 	return nil, nil
 }
 
-func (h *noopHandler) Resources() []protocol.Resource {
+func (h *noopHandler) Resources() []Resource {
 	return nil
 }
 
-func (h *noopHandler) ReadResource(string) (*protocol.ResourcesReadResult, error) {
+func (h *noopHandler) ReadResource(string) (*ResourcesReadResult, error) {
 	return nil, nil
 }
 
-func (h *noopHandler) Prompts() []protocol.Prompt {
+func (h *noopHandler) Prompts() []Prompt {
 	return nil
 }
 
-func (h *noopHandler) GetPrompt(string, map[string]string) (*protocol.PromptsGetResult, error) {
+func (h *noopHandler) GetPrompt(string, map[string]string) (*PromptsGetResult, error) {
 	return nil, nil
 }
 

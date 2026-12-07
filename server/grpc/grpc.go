@@ -34,8 +34,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,6 +78,13 @@ type GRPCServer struct {
 	advertiseAddr net.Addr
 	metadata      utils.Metadata
 
+	// useMu serializes Use/UseStream appends. The chains themselves are
+	// read through atomic pointers so a running RPC takes a consistent
+	// snapshot without touching a lock.
+	useMu       sync.Mutex
+	unaryChain  atomic.Pointer[unaryInterceptorChain]
+	streamChain atomic.Pointer[streamInterceptorChain]
+
 	sync.RWMutex
 	wg sync.WaitGroup
 }
@@ -95,7 +104,31 @@ func accessLoggerConfig(cfg *Config, opts *server.Options) LoggerConfig {
 }
 
 // New GRPC server.
+//
+// An unresolvable address is a startup configuration error, so the default
+// logger terminates the process. Use NewWithError when the caller needs to
+// handle that error itself.
 func New(opts *server.Options, cfg *Config) *GRPCServer {
+	srv, err := NewWithError(opts, cfg)
+	if err != nil {
+		opts = opts.Ensure()
+		opts.Logger.Fatal(
+			"grpc server create failed",
+			"server", "grpc",
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	return srv
+}
+
+// NewWithError creates the gRPC server and reports an unresolvable address
+// instead of exiting the process.
+func NewWithError(opts *server.Options, cfg *Config) (*GRPCServer, error) {
 	opts = opts.Ensure()
 	cfg = cfg.Ensure()
 
@@ -108,28 +141,27 @@ func New(opts *server.Options, cfg *Config) *GRPCServer {
 	// TCP default
 	addr, err = net.ResolveTCPAddr(cfg.Network, cfg.Address)
 	if err != nil {
-		opts.Logger.Fatal(
-			"network address resolve failed",
-			"string", cfg.Address,
-			"error", err.Error(),
-		)
-
-		return nil
+		return nil, fmt.Errorf("%w: %q: %w", server.ErrInvalidAddress, cfg.Address, err)
 	}
 
 	if cfg.AdvertiseAddress != "" {
 		advertiseAddr, err = net.ResolveTCPAddr(cfg.Network, cfg.AdvertiseAddress)
 		if err != nil {
-			opts.Logger.Fatal(
-				"advertise network address resolve failed",
-				"string", cfg.AdvertiseAddress,
-				"error", err.Error(),
-			)
-
-			return nil
+			return nil, fmt.Errorf("%w: advertise %q: %w", server.ErrInvalidAddress, cfg.AdvertiseAddress, err)
 		}
 	} else {
 		advertiseAddr = addr
+	}
+
+	if server.IsWildcardAddress(cfg.Address) {
+		opts.Logger.WarnContext(
+			opts.Context,
+			"server binds to all interfaces; set a specific address for production",
+			"server", "grpc",
+			"id", opts.ID,
+			"name", opts.Name,
+			"address", cfg.Address,
+		)
 	}
 
 	opts.Addr = addr
@@ -142,6 +174,13 @@ func New(opts *server.Options, cfg *Config) *GRPCServer {
 		options:       opts,
 		metadata:      utils.NewMetadata(),
 	}
+
+	// The construction-time interceptors seed the dynamic chain, so Use
+	// and Config share one ordering rule: application interceptors run
+	// after the built-in recovery/tracing/access chain, in registration
+	// order.
+	srv.unaryChain.Store(&unaryInterceptorChain{interceptors: compactUnary(cfg.UnaryInterceptors)})
+	srv.streamChain.Store(&streamInterceptorChain{interceptors: compactStream(cfg.StreamInterceptors)})
 
 	// Set tracer
 	var tr trace.Tracer
@@ -198,36 +237,28 @@ func New(opts *server.Options, cfg *Config) *GRPCServer {
 	// X-B3-* headers injected by the tracing interceptor, so this order
 	// matters. A single ChainUnaryInterceptor call holds the whole chain.
 	// Recovery stays outermost so panics from any inner interceptor or
-	// the handler never crash the Serve loop.
-	gopts = append(gopts, grpc.ChainUnaryInterceptor(
-		NewRecoveryInterceptor(
-			LoggerConfig{
-				Logger: opts.Logger,
-			},
-		),
-		NewTracingInterceptor(
-			TracerConfig{
-				Tracer: tr,
-			},
-		),
-		NewAccessLoggerInterceptor(
-			accessLoggerConfig(cfg, opts),
-		),
-	), grpc.ChainStreamInterceptor(
-		NewStreamRecoveryInterceptor(
-			LoggerConfig{
-				Logger: opts.Logger,
-			},
-		),
-		NewStreamTracingInterceptor(
-			TracerConfig{
-				Tracer: tr,
-			},
-		),
-		NewStreamAccessLoggerInterceptor(
-			accessLoggerConfig(cfg, opts),
-		),
-	))
+	// the handler never crash the Serve loop. Application interceptors run
+	// inside the access logger so a rejection is still logged and counted.
+	unaryChain := make([]grpc.UnaryServerInterceptor, 0, 4)
+	unaryChain = append(unaryChain,
+		NewRecoveryInterceptor(LoggerConfig{Logger: opts.Logger}),
+		NewTracingInterceptor(TracerConfig{Tracer: tr}),
+		NewAccessLoggerInterceptor(accessLoggerConfig(cfg, opts)),
+		srv.dispatchUnary(),
+	)
+
+	streamChain := make([]grpc.StreamServerInterceptor, 0, 4)
+	streamChain = append(streamChain,
+		NewStreamRecoveryInterceptor(LoggerConfig{Logger: opts.Logger}),
+		NewStreamTracingInterceptor(TracerConfig{Tracer: tr}),
+		NewStreamAccessLoggerInterceptor(accessLoggerConfig(cfg, opts)),
+		srv.dispatchStream(),
+	)
+
+	gopts = append(gopts,
+		grpc.ChainUnaryInterceptor(unaryChain...),
+		grpc.ChainStreamInterceptor(streamChain...),
+	)
 
 	app := grpc.NewServer(gopts...)
 	// BREAKING: reflection is opt-in (default off). Legacy DisableReflection=false
@@ -248,7 +279,7 @@ func New(opts *server.Options, cfg *Config) *GRPCServer {
 
 	server.Set(srv)
 
-	return srv
+	return srv, nil
 }
 
 // Context returns the component context.

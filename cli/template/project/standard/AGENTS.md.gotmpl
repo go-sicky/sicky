@@ -34,17 +34,25 @@ Run the binary directly:
 - `config.go` owns the root `ConfigDef`: the `server`, `service`, `sicky` and
   `app` blocks decoded from `config.json`.
 - `app/config.go` owns the application settings (`AdminUsername`,
-  `AdminPassword`, `GeneralToken`), `Ensure()` and the package-level
-  `app.Config` assigned in `main`.
-{{if .WithAuth}}- `app/session.go` owns the in-memory access-token sessions read by
-  `validateSession`.
+  `AdminPassword`, `AdminPasswordHash`, `SessionSecret`, `SessionTTL`,
+  `GeneralToken`), `Ensure()` and the package-level `app.Config` assigned in
+  `main`.
+{{if .WithAuth}}- `app/session.go` issues and verifies HS256 JWT access tokens through
+  `auth/jwt`; `DeleteSession` maintains a process-local `jti` revocation list
+  for logout. A multi-instance deployment needs a shared revocation store or
+  short token lifetimes.
+- `handler/auth.http.go` throttles login attempts per remote address.
 
 ### Credentials
 
 The `app` block ships empty credentials. `service.Auth.Authenticate` fails
-closed when either admin field is empty, so `POST /auth/login` returns 401
-until both are configured. There is no default `admin/admin`, and no token is
-generated at build time. Keep real values out of version control.
+closed when no credential is configured, so `POST /auth/login` returns 401
+until `admin_username` and either `admin_password_hash` or `admin_password`
+are set. Prefer the bcrypt hash (`sicky config hash-password`). There is no
+default `admin/admin`, and no token is generated at build time. Keep real
+values out of version control. An empty `session_secret` is replaced with an
+ephemeral one at startup, which logs a warning and invalidates sessions on
+restart.
 
 {{end}}{{if .Models}}### Models and the Database
 
@@ -56,15 +64,16 @@ placeholder DSN:
 "dsn": "postgres://postgres:postgres@localhost:5432/{{.Name}}?sslmode=disable"
 ```
 
-Replace it with the real connection before starting the service. `--initdb`
-(note the double dash) runs `CREATE EXTENSION IF NOT EXISTS "uuid-ossp"`, then
-every model's `InitDB`, and exits without serving.
+Replace it with the real connection before starting the service. Versioned SQL
+migrations live in `migrations/`; run them with `sicky migrate up` (or
+`status` / `down` / `create <name>`). `--initdb` remains a development
+convenience that runs every model's `InitDB`, then exits; do not use it as a
+production migration strategy.
 
-Models use the standard library `uuid` package and declare
-`bun:"id,pk,default:uuid_generate_v4()"`. That default comes from PostgreSQL's
-`uuid-ossp` extension: a non-PostgreSQL driver must remove
-`default:uuid_generate_v4()` from the `ID` field. `Create` assigns an ID in Go
-when it is nil, so only the DDL default changes.
+Models use the standard library `uuid` package; `Create` calls `EnsureID`,
+which assigns a new UUID in Go when the field is nil. There is no
+database-specific UUID default, so the same model works with every Bun dialect,
+and the generated migration pair follows the same convention.
 
 {{end}}## Conventions
 
@@ -75,8 +84,9 @@ when it is nil, so only the DDL default changes.
   `utils.BunAutoFormat` / `utils.BunAutoFormatWithStatus`; codes and messages
   live in `handler/response` (`response.Code*`, `response.Msg*`).
 {{end}}- One resource is one set of files: `model/<name>.go`, `service/<name>.go`,
-  `handler/<name>.http.go`, plus declarations appended to
-  `handler/request/http.go` and `handler/response/http.go`.
+  `handler/<name>.http.go`, a timestamped `migrations/*.<name>.up.sql`/`.down.sql`
+  pair, plus declarations appended to `handler/request/http.go` and
+  `handler/response/http.go`.
 - Check every error; generated code contains no bare `_ =`.
 - Log messages are lowercase (`logger.Logger.*Context`); error details stay in
   the server log, not in the response body.

@@ -31,9 +31,9 @@
 package mcp
 
 const (
-	// MCPTransportStdio is a mcp constant.
+	// MCPTransportStdio is the stdio transport name.
 	MCPTransportStdio = "stdio"
-	// MCPTransportHTTP is a mcp constant.
+	// MCPTransportHTTP is the Streamable HTTP transport name.
 	MCPTransportHTTP = "http"
 )
 

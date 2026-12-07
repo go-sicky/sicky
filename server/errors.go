@@ -45,6 +45,22 @@ import "errors"
 // of this one, so their exported names still resolve and any of them matches.
 var ErrIncompleteTLSConfig = errors.New("incomplete TLS configuration: both tls_cert_pem and tls_key_pem must be set")
 
+// ErrInvalidAddress reports an address the server implementation could not
+// resolve. NewWithError returns it for callers that want to handle the
+// failure; New logs it through the configured logger and terminates the
+// process, which is the expected startup contract.
+var ErrInvalidAddress = errors.New("server: invalid network address")
+
+// ErrInsecureProductionConfig reports a server configured with
+// require_production_guards but missing the guards it names. It is opt-in:
+// the default configuration keeps the historical warnings instead.
+var ErrInsecureProductionConfig = errors.New("server: production guards are required but not configured")
+
+// ErrServerRunning reports a registration attempted after Start. Middleware
+// and handler registration are construction-time operations; mutating the
+// chain while requests are in flight is a data race.
+var ErrServerRunning = errors.New("server: already running")
+
 /*
  * Local variables:
  * tab-width: 4

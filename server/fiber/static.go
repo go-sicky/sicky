@@ -229,8 +229,16 @@ func (h *StaticHandler) plainNotFound(c fiber.Ctx) error {
 // fiber's MaxAge option can only express "public, max-age=N"; this keeps
 // the full Cache-Control string the configuration allows.
 func (h *StaticHandler) modifyResponse(c fiber.Ctx) error {
-	if value := h.mount.Config().CacheControl; value != "" {
+	cfg := h.mount.Config()
+	if value := cfg.CacheControl; value != "" {
 		c.Set(fiber.HeaderCacheControl, value)
+	}
+
+	if cfg.Untrusted {
+		c.Set(fiber.HeaderContentSecurityPolicy, "sandbox")
+		if !fileserve.InlineSafe(c.Path()) {
+			c.Set(fiber.HeaderContentDisposition, "attachment")
+		}
 	}
 
 	return nil

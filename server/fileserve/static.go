@@ -56,8 +56,24 @@ type StaticConfig struct {
 	// ByteRange is a pointer so an omitted key keeps range requests on
 	// while an explicit false can turn them off.
 	ByteRange *bool `json:"byte_range" mapstructure:"byte_range" yaml:"byte_range"`
+	// Untrusted marks a mount whose files were uploaded by clients. It
+	// adds CSP sandbox and forces all but known raster images to
+	// Content-Disposition: attachment, so an uploaded HTML/SVG document
+	// cannot execute on the application's origin.
+	Untrusted bool `json:"-" mapstructure:"-" yaml:"-"`
 	// FS is Go-only and has no configuration form.
 	FS fs.FS `json:"-" mapstructure:"-" yaml:"-"`
+}
+
+// InlineSafe reports whether a filename is a raster image safe to render
+// inline from an untrusted mount. Everything else is a download.
+func InlineSafe(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico":
+		return true
+	default:
+		return false
+	}
 }
 
 // Ensure fills defaults and normalizes the prefix. It is nil-safe.

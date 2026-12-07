@@ -1,0 +1,4 @@
+-- Roll back the {{.Name}} resource ({{if .Dialect}}{{.Dialect}}{{else}}postgres{{end}}).
+{{if eq .Dialect "mysql"}}DROP TABLE IF EXISTS `{{.Table}}`;
+{{else}}DROP TABLE IF EXISTS "{{.Table}}";
+{{end}}

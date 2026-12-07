@@ -33,6 +33,7 @@ package udp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -93,7 +94,31 @@ type UDPServer struct {
 }
 
 // New UDP server.
+//
+// An unresolvable address is a startup configuration error, so the default
+// logger terminates the process. Use NewWithError when the caller needs to
+// handle that error itself.
 func New(opts *server.Options, cfg *Config) *UDPServer {
+	srv, err := NewWithError(opts, cfg)
+	if err != nil {
+		opts = opts.Ensure()
+		opts.Logger.Fatal(
+			"udp server create failed",
+			"server", "udp",
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	return srv
+}
+
+// NewWithError creates the UDP server and reports an unresolvable address
+// instead of exiting the process.
+func NewWithError(opts *server.Options, cfg *Config) (*UDPServer, error) {
 	opts = opts.Ensure()
 	negRead, negWrite, negSessions, negRate := cfg.ReadTimeout, cfg.WriteTimeout, cfg.MaxSessions, cfg.MaxPacketsPerSecond
 	cfg = cfg.Ensure()
@@ -130,6 +155,10 @@ func New(opts *server.Options, cfg *Config) *UDPServer {
 		)
 	}
 
+	if cfg.RequireProductionGuards && (cfg.MaxPacketsPerSecond == 0 || cfg.MaxSessions == 0) {
+		return nil, fmt.Errorf("%w: udp requires max_sessions and max_packets_per_second", server.ErrInsecureProductionConfig)
+	}
+
 	var (
 		addr          net.Addr
 		advertiseAddr net.Addr
@@ -138,28 +167,27 @@ func New(opts *server.Options, cfg *Config) *UDPServer {
 
 	addr, err = net.ResolveUDPAddr(cfg.Network, cfg.Address)
 	if err != nil {
-		opts.Logger.Fatal(
-			"network address resolve failed",
-			"string", cfg.Address,
-			"error", err.Error(),
-		)
-
-		return nil
+		return nil, fmt.Errorf("%w: %q: %w", server.ErrInvalidAddress, cfg.Address, err)
 	}
 
 	if cfg.AdvertiseAddress != "" {
 		advertiseAddr, err = net.ResolveUDPAddr(cfg.Network, cfg.AdvertiseAddress)
 		if err != nil {
-			opts.Logger.Fatal(
-				"advertise network address resolve failed",
-				"string", cfg.AdvertiseAddress,
-				"error", err.Error(),
-			)
-
-			return nil
+			return nil, fmt.Errorf("%w: advertise %q: %w", server.ErrInvalidAddress, cfg.AdvertiseAddress, err)
 		}
 	} else {
 		advertiseAddr = addr
+	}
+
+	if server.IsWildcardAddress(cfg.Address) {
+		opts.Logger.WarnContext(
+			opts.Context,
+			"server binds to all interfaces; set a specific address for production",
+			"server", "udp",
+			"id", opts.ID,
+			"name", opts.Name,
+			"address", cfg.Address,
+		)
 	}
 
 	srv := &UDPServer{
@@ -189,7 +217,7 @@ func New(opts *server.Options, cfg *Config) *UDPServer {
 
 	server.Set(srv)
 
-	return srv
+	return srv, nil
 }
 
 // Context returns the component context.

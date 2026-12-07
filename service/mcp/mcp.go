@@ -59,7 +59,7 @@ type MCP struct {
 	registries []registry.Registry
 	tracers    []tracer.Tracer
 	handlers   []Handler
-	mcpServer  *MCPServer
+	sdkServer  *SDKServer
 }
 
 // New creates a new instance (nil on invalid config).
@@ -79,7 +79,7 @@ func New(opts *service.Options, cfg *Config) *MCP {
 		Prompts:   &PromptsCapability{},
 	}
 
-	svc.mcpServer = NewMCPServer(
+	svc.sdkServer = NewSDKServer(
 		ImplementationInfo{
 			Name:    opts.Name,
 			Version: opts.Version,
@@ -285,7 +285,7 @@ func (s *MCP) Handle(hdls ...Handler) {
 	s.handlers = append(s.handlers, hdls...)
 	s.mu.Unlock()
 
-	s.mcpServer.Handle(hdls...)
+	s.sdkServer.Handle(hdls...)
 
 	s.options.Logger.InfoContext(
 		s.ctx,
@@ -295,9 +295,33 @@ func (s *MCP) Handle(hdls ...Handler) {
 	)
 }
 
-// MCPServer returns the underlying MCP server.
-func (s *MCP) MCPServer() *MCPServer {
-	return s.mcpServer
+// SDKServer returns the underlying official-SDK MCP server.
+func (s *MCP) SDKServer() *SDKServer {
+	return s.sdkServer
+}
+
+// ServeStdio serves MCP over stdin/stdout. It blocks until ctx is canceled or
+// the peer disconnects; the caller owns the blocking serve, exactly as with
+// SDKServer.ServeStdio.
+func (s *MCP) ServeStdio(ctx context.Context) error {
+	return s.sdkServer.ServeStdio(s.serveContext(ctx))
+}
+
+// ServeStreamableHTTP serves MCP over the SDK's Streamable HTTP transport and
+// blocks until ctx is canceled. Options are forwarded to the SDK server (for
+// example WithHTTPGuard).
+func (s *MCP) ServeStreamableHTTP(ctx context.Context, addr string, opts ...HTTPOption) error {
+	return s.sdkServer.ServeStreamableHTTP(s.serveContext(ctx), addr, opts...)
+}
+
+// serveContext keeps a nil context from reaching the SDK: the component
+// context is the documented fallback.
+func (s *MCP) serveContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return s.ctx
+	}
+
+	return ctx
 }
 
 // Handlers returns the registered handlers.

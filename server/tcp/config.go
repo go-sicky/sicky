@@ -71,6 +71,10 @@ type Config struct {
 	// ShutdownTimeout bounds the Stop drain in seconds. A blocking
 	// handler must never wedge shutdown forever.
 	ShutdownTimeout int `json:"shutdown_timeout" mapstructure:"shutdown_timeout" yaml:"shutdown_timeout"`
+	// RequireProductionGuards is opt-in. When true, NewWithError refuses a
+	// configuration without read_timeout and max_sessions instead of only
+	// warning. The default false preserves historical behavior.
+	RequireProductionGuards bool `json:"require_production_guards" mapstructure:"require_production_guards" yaml:"require_production_guards"`
 }
 
 // DefaultConfig returns the default configuration.

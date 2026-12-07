@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"net"
 	"net/http"
+	"sync"
+	"time"
 
 	"{{.Module}}/app"
 	"{{.Module}}/handler/request"
@@ -24,6 +27,66 @@ func NewHTTPAuth() *HTTPAuth {
 	}
 
 	return h
+}
+
+// Login throttling is deliberately process-local. A multi-instance
+// deployment should enforce the same limit at the gateway or in Redis; this
+// example still makes a single instance impractical to brute force.
+const (
+	loginMaxAttempts = 5
+	loginWindow      = time.Minute
+)
+
+type loginEntry struct {
+	count int
+	reset time.Time
+}
+
+var loginAttempts = struct {
+	sync.Mutex
+	entries map[string]*loginEntry
+}{entries: make(map[string]*loginEntry)}
+
+func loginKey(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err == nil && host != "" {
+		return host
+	}
+
+	return remote
+}
+
+func allowLogin(key string) bool {
+	now := time.Now()
+
+	loginAttempts.Lock()
+	defer loginAttempts.Unlock()
+
+	if len(loginAttempts.entries) > 4096 {
+		for k, entry := range loginAttempts.entries {
+			if !entry.reset.After(now) {
+				delete(loginAttempts.entries, k)
+			}
+		}
+
+		if len(loginAttempts.entries) > 4096 {
+			loginAttempts.entries = make(map[string]*loginEntry)
+		}
+	}
+
+	entry := loginAttempts.entries[key]
+	if entry == nil || !entry.reset.After(now) {
+		entry = &loginEntry{reset: now.Add(loginWindow)}
+		loginAttempts.entries[key] = entry
+	}
+
+	if entry.count >= loginMaxAttempts {
+		return false
+	}
+
+	entry.count++
+
+	return true
 }
 
 // Name returns the handler name.
@@ -53,6 +116,14 @@ func (h *HTTPAuth) login(w http.ResponseWriter, req bunrouter.Request) error {
 	r := new(request.HttpAuthPostLogin)
 	resp := utils.WrapHTTPResponse(nil)
 
+	if !allowLogin(loginKey(req.RemoteAddr)) {
+		resp.Code = response.CodeTooManyRequests
+		resp.Message = response.MsgTooManyRequests
+		resp.Status = http.StatusTooManyRequests
+
+		return utils.BunAutoFormatWithStatus(w, http.StatusTooManyRequests, req, resp)
+	}
+
 	if err := utils.BunAutoBind(req, r); err != nil {
 		// The parse detail describes the client's body; it stays in the
 		// server log while the response carries the generic message.
@@ -75,7 +146,16 @@ func (h *HTTPAuth) login(w http.ResponseWriter, req bunrouter.Request) error {
 		return utils.BunAutoFormatWithStatus(w, http.StatusUnauthorized, req, resp)
 	}
 
-	token := app.AppendSession(r.Username, "")
+	token, err := app.IssueSession(r.Username)
+	if err != nil {
+		logger.Logger.ErrorContext(ctx, "login: issue session failed", "error", err)
+		resp.Code = response.CodeGeneralError
+		resp.Message = response.MsgGeneralError
+		resp.Status = http.StatusInternalServerError
+
+		return utils.BunAutoFormatWithStatus(w, http.StatusInternalServerError, req, resp)
+	}
+
 	logger.Logger.InfoContext(ctx, "login succeeded", "username", r.Username)
 	resp.Data = &response.HttpAuthPostLogin{AccessToken: token}
 

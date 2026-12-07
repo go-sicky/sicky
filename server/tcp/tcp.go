@@ -76,8 +76,32 @@ type TCPServer struct {
 	acceptWg sync.WaitGroup
 }
 
-// New creates a new instance (nil on invalid config).
+// New creates a new instance.
+//
+// An unresolvable address is a startup configuration error, so the default
+// logger terminates the process. Use NewWithError when the caller needs to
+// handle that error itself.
 func New(opts *server.Options, cfg *Config) *TCPServer {
+	srv, err := NewWithError(opts, cfg)
+	if err != nil {
+		opts = opts.Ensure()
+		opts.Logger.Fatal(
+			"tcp server create failed",
+			"server", "tcp",
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	return srv
+}
+
+// NewWithError creates the TCP server and reports an unresolvable address
+// instead of exiting the process.
+func NewWithError(opts *server.Options, cfg *Config) (*TCPServer, error) {
 	opts = opts.Ensure()
 	negRead, negWrite, negSessions, negMsg := cfg.ReadTimeout, cfg.WriteTimeout, cfg.MaxSessions, cfg.MaxMessageBytes
 	cfg = cfg.Ensure()
@@ -121,6 +145,10 @@ func New(opts *server.Options, cfg *Config) *TCPServer {
 		)
 	}
 
+	if cfg.RequireProductionGuards && (cfg.ReadTimeout == 0 || cfg.MaxSessions == 0) {
+		return nil, fmt.Errorf("%w: tcp requires read_timeout and max_sessions", server.ErrInsecureProductionConfig)
+	}
+
 	var (
 		addr          net.Addr
 		advertiseAddr net.Addr
@@ -129,28 +157,27 @@ func New(opts *server.Options, cfg *Config) *TCPServer {
 
 	addr, err = net.ResolveTCPAddr(cfg.Network, cfg.Address)
 	if err != nil {
-		opts.Logger.Fatal(
-			"network address resolve failed",
-			"string", cfg.Address,
-			"error", err.Error(),
-		)
-
-		return nil
+		return nil, fmt.Errorf("%w: %q: %w", server.ErrInvalidAddress, cfg.Address, err)
 	}
 
 	if cfg.AdvertiseAddress != "" {
 		advertiseAddr, err = net.ResolveTCPAddr(cfg.Network, cfg.AdvertiseAddress)
 		if err != nil {
-			opts.Logger.Fatal(
-				"network address resolve failed",
-				"string", cfg.AdvertiseAddress,
-				"error", err.Error(),
-			)
-
-			return nil
+			return nil, fmt.Errorf("%w: advertise %q: %w", server.ErrInvalidAddress, cfg.AdvertiseAddress, err)
 		}
 	} else {
 		advertiseAddr = addr
+	}
+
+	if server.IsWildcardAddress(cfg.Address) {
+		opts.Logger.WarnContext(
+			opts.Context,
+			"server binds to all interfaces; set a specific address for production",
+			"server", "tcp",
+			"id", opts.ID,
+			"name", opts.Name,
+			"address", cfg.Address,
+		)
 	}
 
 	srv := &TCPServer{
@@ -179,7 +206,7 @@ func New(opts *server.Options, cfg *Config) *TCPServer {
 
 	server.Set(srv)
 
-	return srv
+	return srv, nil
 }
 
 // Context returns the component context.
@@ -729,7 +756,7 @@ func (srv *TCPServer) Stop() error {
 	srv.options.RunBeforeStop()
 
 	var errs []error
-	if err := listener.Close(); err != nil {
+	if err := listener.Close(); err != nil && !utils.IsClosedConnError(err) {
 		srv.options.Logger.ErrorContext(
 			srv.ctx,
 			"network close failed",
@@ -773,7 +800,9 @@ func (srv *TCPServer) Stop() error {
 	// EOF and exit, then wait for them.
 	srv.connsMu.Lock()
 	for c := range srv.conns {
-		if err := c.Close(); err != nil {
+		// A connection the peer (or the session reaper) already closed
+		// answers with ErrClosed; that is a completed close, not a failure.
+		if err := c.Close(); err != nil && !utils.IsClosedConnError(err) {
 			errs = append(errs, err)
 		}
 	}

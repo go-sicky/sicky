@@ -11,12 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/go-sicky/sicky/utils"
 )
@@ -24,7 +26,7 @@ import (
 func configRun(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "sicky config: missing subcommand")
-		fmt.Fprintln(os.Stderr, "Usage: sicky config <validate|init|show> [flags]")
+		fmt.Fprintln(os.Stderr, "Usage: sicky config <validate|init|show|hash-password> [flags]")
 
 		return 1
 	}
@@ -38,6 +40,8 @@ func configRun(args []string) int {
 		return configInit(rest)
 	case "show":
 		return configShow(rest)
+	case "hash-password":
+		return configHashPassword(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "sicky config: unknown subcommand %q\n", sub)
 
@@ -49,6 +53,7 @@ func configValidate(args []string) int {
 	fs := pflag.NewFlagSet("config validate", pflag.ContinueOnError)
 	configFlag := fs.StringP("config", "C", "config", "Config file base name or path")
 	configType := fs.String("config-type", "json", "Config format")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, pflag.ErrHelp) {
 			return 0
@@ -67,6 +72,10 @@ func configValidate(args []string) int {
 	}
 
 	warns := lintConfig(v)
+	if *jsonOut {
+		return writeConfigValidateJSON(file, warns)
+	}
+
 	fmt.Printf("  ok: %s (%d warnings)\n", file, len(warns))
 	for _, w := range warns {
 		fmt.Printf("  warn: %s\n", w)
@@ -75,6 +84,36 @@ func configValidate(args []string) int {
 	if len(warns) > 0 {
 		return 0
 	}
+
+	return 0
+}
+
+// configValidateReport is the `sicky config validate --json` payload. OK is
+// always true on this path: a config that could not be loaded reports to
+// stderr and exits 1 without emitting a report, because there is no file to
+// name.
+type configValidateReport struct {
+	OK       bool     `json:"ok"`
+	File     string   `json:"file"`
+	Warnings []string `json:"warnings"`
+}
+
+func writeConfigValidateJSON(file string, warns []string) int {
+	// Encode an empty array rather than null: a consumer can then range over
+	// the field without a nil check, and "no warnings" is distinguishable
+	// from "the tool did not report".
+	if warns == nil {
+		warns = []string{}
+	}
+
+	data, err := json.MarshalIndent(configValidateReport{OK: true, File: file, Warnings: warns}, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sicky config validate: %s\n", err.Error())
+
+		return 1
+	}
+
+	fmt.Println(string(data))
 
 	return 0
 }
@@ -184,6 +223,49 @@ func configShow(args []string) int {
 	}
 
 	fmt.Println(string(data))
+
+	return 0
+}
+
+func configHashPassword(args []string) int {
+	fs := pflag.NewFlagSet("config hash-password", pflag.ContinueOnError)
+	password := fs.String("password", "", "Password to hash (omit to read from stdin; the command line is visible to other users)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			return 0
+		}
+
+		fmt.Fprintf(os.Stderr, "sicky config hash-password: %s\n", err.Error())
+
+		return 1
+	}
+
+	value := *password
+	if value == "" {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sicky config hash-password: %s\n", err.Error())
+
+			return 1
+		}
+
+		value = strings.TrimRight(string(data), "\r\n")
+	}
+
+	if value == "" {
+		fmt.Fprintln(os.Stderr, "sicky config hash-password: empty password")
+
+		return 1
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(value), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sicky config hash-password: %s\n", err.Error())
+
+		return 1
+	}
+
+	fmt.Println(string(hash))
 
 	return 0
 }

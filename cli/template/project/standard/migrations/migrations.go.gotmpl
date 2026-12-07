@@ -1,0 +1,24 @@
+// Package migrations is the project's migration set.
+//
+// SQL files in this directory are discovered into Migrations, and a Go
+// migration registers itself with Migrations.MustRegister from its init
+// function. Generated Go migrations use the same timestamp prefix as the SQL
+// pair, because Bun reads the migration ID back out of the file name.
+package migrations
+
+import (
+	"github.com/uptrace/bun/migrate"
+)
+
+// Migrations is the set cmd/migrate runs. The directory is where new
+// migration files are written; SQL discovery uses the runner's --dir.
+var Migrations = migrate.NewMigrations(migrate.WithMigrationsDirectory("migrations"))
+
+/*
+ * Local variables:
+ * tab-width: 4
+ * c-basic-offset: 4
+ * End:
+ * vim600: sw=4 ts=4 fdm=marker
+ * vim<600: sw=4 ts=4
+ */

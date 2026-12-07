@@ -8,6 +8,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -18,9 +19,26 @@ import (
 	"github.com/spf13/pflag"
 )
 
+// doctorCheck is one `sicky doctor` probe. The JSON tags are a public
+// contract: scripts consume `sicky doctor --json`, so renaming a field is a
+// breaking change rather than a cosmetic one.
+type doctorCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
+}
+
+// doctorReport is the `sicky doctor --json` envelope. OK mirrors the exit
+// code (0 for true, 1 for false) so a consumer can rely on either.
+type doctorReport struct {
+	OK     bool          `json:"ok"`
+	Checks []doctorCheck `json:"checks"`
+}
+
 func doctorRun(args []string) int {
 	fs := pflag.NewFlagSet("doctor", pflag.ContinueOnError)
 	configFlag := fs.StringP("config", "C", "config", "Config file to validate")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, pflag.ErrHelp) {
 			return 0
@@ -31,15 +49,46 @@ func doctorRun(args []string) int {
 		return 1
 	}
 
+	checks := collectDoctorChecks(*configFlag)
+
 	fail := 0
-	check := func(name string, ok bool, detail string) {
-		status := "ok"
-		if !ok {
-			status = "FAIL"
+	for _, c := range checks {
+		if !c.OK {
 			fail++
 		}
+	}
 
-		fmt.Printf("  [%s] %s %s\n", status, name, detail)
+	if *jsonOut {
+		return writeDoctorJSON(checks, fail == 0)
+	}
+
+	// Text output is unchanged from the pre-JSON implementation: the shape
+	// (`  [ok] name detail`) is what operators and existing scripts read.
+	for _, c := range checks {
+		status := "ok"
+		if !c.OK {
+			status = "FAIL"
+		}
+
+		fmt.Printf("  [%s] %s %s\n", status, c.Name, c.Detail)
+	}
+
+	if fail > 0 {
+		return 1
+	}
+
+	fmt.Println("  doctor: all required checks passed")
+
+	return 0
+}
+
+// collectDoctorChecks runs every probe in the documented order. Checks are
+// collected before printing so the text and JSON renderers share one result
+// set (and one failure count).
+func collectDoctorChecks(configFlag string) []doctorCheck {
+	checks := make([]doctorCheck, 0, 7)
+	check := func(name string, ok bool, detail string) {
+		checks = append(checks, doctorCheck{Name: name, OK: ok, Detail: detail})
 	}
 
 	// go toolchain.
@@ -72,10 +121,10 @@ func doctorRun(args []string) int {
 	}
 
 	// config validation (best effort).
-	if _, _, err := loadConfigFile(*configFlag, "json"); err != nil {
-		check("config", true, fmt.Sprintf("no readable %s.json in CWD (optional): %s", *configFlag, err.Error()))
+	if _, _, err := loadConfigFile(configFlag, "json"); err != nil {
+		check("config", true, fmt.Sprintf("no readable %s.json in CWD (optional): %s", configFlag, err.Error()))
 	} else {
-		check("config", true, *configFlag+".json readable")
+		check("config", true, configFlag+".json readable")
 	}
 
 	// Common ports.
@@ -90,23 +139,88 @@ func doctorRun(args []string) int {
 		check("port "+port, true, "free")
 	}
 
-	_ = runtime.GOOS
-	if fail > 0 {
+	return checks
+}
+
+// writeDoctorJSON renders the report and maps the overall result onto the
+// same exit code the text renderer uses. Marshal cannot fail for this struct
+// (only strings and bools), but the error is still reported rather than
+// swallowed so a future field can never silently produce empty output.
+func writeDoctorJSON(checks []doctorCheck, ok bool) int {
+	data, err := json.MarshalIndent(doctorReport{OK: ok, Checks: checks}, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sicky doctor: %s\n", err.Error())
+
 		return 1
 	}
 
-	fmt.Println("  doctor: all required checks passed")
+	fmt.Println(string(data))
+
+	if !ok {
+		return 1
+	}
 
 	return 0
 }
 
+// infoReport is the `sicky info --json` payload. Keys are snake_case to match
+// the rest of the CLI's machine-readable output.
+type infoReport struct {
+	Version   string `json:"version"`
+	Branch    string `json:"branch"`
+	Commit    string `json:"commit"`
+	BuildTime string `json:"build_time"`
+	Go        string `json:"go"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
+	Module    string `json:"module"`
+	Project   string `json:"project"`
+}
+
 func infoRun(args []string) int {
-	_ = args
-	fmt.Printf("sicky %s (%s, %s)\n", Version, Branch, Commit)
-	fmt.Printf("  built:   %s\n", BuildTime)
-	fmt.Printf("  go:      %s %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
-	fmt.Printf("  module:  %s\n", detectModule())
-	fmt.Printf("  project: %s\n", detectProjectName())
+	fs := pflag.NewFlagSet("info", pflag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			return 0
+		}
+
+		fmt.Fprintf(os.Stderr, "sicky info: %s\n", err.Error())
+
+		return 1
+	}
+
+	info := infoReport{
+		Version:   Version,
+		Branch:    Branch,
+		Commit:    Commit,
+		BuildTime: BuildTime,
+		Go:        runtime.Version(),
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
+		Module:    detectModule(),
+		Project:   detectProjectName(),
+	}
+
+	if *jsonOut {
+		data, err := json.MarshalIndent(info, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sicky info: %s\n", err.Error())
+
+			return 1
+		}
+
+		fmt.Println(string(data))
+
+		return 0
+	}
+
+	// Text output is unchanged; keep the column padding byte-for-byte.
+	fmt.Printf("sicky %s (%s, %s)\n", info.Version, info.Branch, info.Commit)
+	fmt.Printf("  built:   %s\n", info.BuildTime)
+	fmt.Printf("  go:      %s %s/%s\n", info.Go, info.OS, info.Arch)
+	fmt.Printf("  module:  %s\n", info.Module)
+	fmt.Printf("  project: %s\n", info.Project)
 
 	return 0
 }

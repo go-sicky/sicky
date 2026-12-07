@@ -24,7 +24,7 @@ func TestProxySettingsTrustsLoopbackOnly(t *testing.T) {
 	}
 
 	if trusted.Private {
-		t.Fatal("the whole private range must not be trusted: every Docker/K8s/LAN peer is private and could forge forwarded headers")
+		t.Fatal("the whole private range must not be trusted: every Docker/container/LAN peer is private and could forge forwarded headers")
 	}
 
 	if trusted.LinkLocal {

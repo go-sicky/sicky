@@ -326,6 +326,76 @@ func TestUploadParity(t *testing.T) {
 	}
 }
 
+// TestUntrustedStaticHeaders pins the upload-serve policy on both stacks:
+// HTML/SVG are downloads, while a raster image may still render inline.
+func TestUntrustedStaticHeaders(t *testing.T) {
+	root := t.TempDir()
+
+	for name, content := range map[string]string{
+		"page.html": "<script>alert(1)</script>",
+		"icon.svg":  `<svg xmlns="http://www.w3.org/2000/svg"></svg>`,
+		"photo.png": "not-a-real-png",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &fileserve.StaticConfig{
+		Prefix:    "/uploads",
+		Dir:       root,
+		Untrusted: true,
+	}
+
+	httpHandler, err := httppkg.NewStatic(cfg)
+	if err != nil {
+		t.Fatalf("http static: %v", err)
+	}
+
+	defer func() {
+		_ = httpHandler.Close()
+	}()
+
+	router := bunrouter.New()
+	httpHandler.Register(router)
+
+	fiberHandler, err := fiberpkg.NewStatic(cfg)
+	if err != nil {
+		t.Fatalf("fiber static: %v", err)
+	}
+
+	defer func() {
+		_ = fiberHandler.Close()
+	}()
+
+	app := fiber.New()
+	fiberHandler.Register(app)
+
+	for _, name := range []string{"page.html", "icon.svg"} {
+		gotHTTP := httpResponse(t, router, http.MethodGet, "/uploads/"+name, nil)
+		gotFiber := fiberResponse(t, app, http.MethodGet, "/uploads/"+name, nil)
+
+		for stack, got := range map[string]response{"http": gotHTTP, "fiber": gotFiber} {
+			if got.headers.Get("Content-Disposition") != "attachment" {
+				t.Errorf("%s: %s Content-Disposition = %q, want attachment", stack, name, got.headers.Get("Content-Disposition"))
+			}
+
+			if got.headers.Get("Content-Security-Policy") != "sandbox" {
+				t.Errorf("%s: %s CSP = %q, want sandbox", stack, name, got.headers.Get("Content-Security-Policy"))
+			}
+		}
+	}
+
+	gotHTTP := httpResponse(t, router, http.MethodGet, "/uploads/photo.png", nil)
+	gotFiber := fiberResponse(t, app, http.MethodGet, "/uploads/photo.png", nil)
+
+	for stack, got := range map[string]response{"http": gotHTTP, "fiber": gotFiber} {
+		if got.headers.Get("Content-Disposition") != "" {
+			t.Errorf("%s: raster image must stay inline, got %q", stack, got.headers.Get("Content-Disposition"))
+		}
+	}
+}
+
 func decodeUpload(t *testing.T, data []byte) fileserve.File {
 	t.Helper()
 

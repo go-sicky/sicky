@@ -1,6 +1,6 @@
 # go-sicky Deadcode Baseline Report
 
-> Generated: 2026-09-05; re-verified 2026-12-02 (stale ranges for `client/http`, `client/websocket` and `manager.go` corrected). Policy: report + gate, no deletion.
+> Generated: 2026-09-05; re-verified 2026-12-02 (stale ranges for `client/http` and `manager.go` corrected). Policy: report + gate, no deletion.
 > `P0` = confirmed dead but deliberately kept. `P1` = defensive/unreachable-via-orchestrator.
 > `P2` = reserved placeholders / compat shims. CLI orphans listed here were
 > **wired back in** (see §4) and are no longer dead.
@@ -44,6 +44,6 @@
 
 - `cli/sicky.go Run()` now dispatches: `serve/s`, `mcp`, `run/r`, `doctor`, `info/i`, `config/c`, `proto/p`, `new/n`, `generate/g`, `version/v`, `help`. `helpRun` documents all of them.
 - `cli/mcp.go serveMCP()` is the single implementation; `serveRun` delegates (dedup; also gains the `pflag.ErrHelp → 0` handling `serve` previously lacked).
-- `cli/generate.go generateRun` now dispatches all `generate_extra.go` stubs: `server, client, service, broker, job, middleware, proto, config, docker, k8s` (plus existing `handler, tool, resource, doc`). `generateProtoFile` is shared with `sicky proto new`.
+- `cli/generate.go generateRun` now dispatches all `generate_extra.go` stubs: `server, client, service, broker, job, middleware, proto, config, docker` (plus existing `handler, tool, resource, doc`). `generateProtoFile` is shared with `sicky proto new`.
 - `cli/run.go` fixed: custom `--config` now also forwards non-default `--config-type` (previously silently dropped, forcing json parsing).
 - Build fix included: `cli/new.go newContext` gained `Servers/Registry/Tracer/DockerRegistry` compat fields + `normalizeNewContext`; new `cli/generate_flags.go` provides the missing `parseGenerateFlags/writeGuard` helpers (`generate_extra.go` + `config_cmd.go` referenced them but they were never committed — `go build ./...` failed before this change).

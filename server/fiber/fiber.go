@@ -34,6 +34,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -93,9 +94,37 @@ type FiberServer struct {
 }
 
 // New HTTP server (go-fiber).
+//
+// An unresolvable address is a startup configuration error, so the default
+// logger terminates the process. Use NewWithError when the caller needs to
+// handle that error itself.
 func New(opts *server.Options, cfg *Config) *FiberServer {
+	srv, err := NewWithError(opts, cfg)
+	if err != nil {
+		opts = opts.Ensure()
+		opts.Logger.Fatal(
+			"fiber server create failed",
+			"server", "fiber",
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	return srv
+}
+
+// NewWithError creates the Fiber server and reports an unresolvable address
+// instead of exiting the process.
+func NewWithError(opts *server.Options, cfg *Config) (*FiberServer, error) {
 	opts = opts.Ensure()
 	cfg = cfg.Ensure()
+
+	if err := cfg.SecurityHeaders.Validate(); err != nil {
+		return nil, fmt.Errorf("security headers: %w", err)
+	}
 
 	var (
 		addr          net.Addr
@@ -106,28 +135,27 @@ func New(opts *server.Options, cfg *Config) *FiberServer {
 	// TCP default
 	addr, err = net.ResolveTCPAddr(cfg.Network, cfg.Address)
 	if err != nil {
-		opts.Logger.Fatal(
-			"network address resolve failed",
-			"string", cfg.Address,
-			"error", err.Error(),
-		)
-
-		return nil
+		return nil, fmt.Errorf("%w: %q: %w", server.ErrInvalidAddress, cfg.Address, err)
 	}
 
 	if cfg.AdvertiseAddress != "" {
 		advertiseAddr, err = net.ResolveTCPAddr(cfg.Network, cfg.AdvertiseAddress)
 		if err != nil {
-			opts.Logger.Fatal(
-				"network address resolve failed",
-				"string", cfg.AdvertiseAddress,
-				"error", err.Error(),
-			)
-
-			return nil
+			return nil, fmt.Errorf("%w: advertise %q: %w", server.ErrInvalidAddress, cfg.AdvertiseAddress, err)
 		}
 	} else {
 		advertiseAddr = addr
+	}
+
+	if server.IsWildcardAddress(cfg.Address) {
+		opts.Logger.WarnContext(
+			opts.Context,
+			"server binds to all interfaces; set a specific address for production",
+			"server", "fiber",
+			"id", opts.ID,
+			"name", opts.Name,
+			"address", cfg.Address,
+		)
 	}
 
 	srv := &FiberServer{
@@ -247,6 +275,7 @@ func New(opts *server.Options, cfg *Config) *FiberServer {
 
 	app.Use(
 		corsMiddleware,
+		NewSecurityHeadersMiddleware(cfg.SecurityHeaders),
 		NewPropagationMiddleware(),
 		NewTracerMiddleware(
 			TracerConfig{
@@ -294,14 +323,14 @@ func New(opts *server.Options, cfg *Config) *FiberServer {
 
 	server.Set(srv)
 
-	return srv
+	return srv, nil
 }
 
 // proxySettings returns the switch and the ranges fiber applies to
 // forwarded headers.
 //
 // Only loopback is trusted by default. Trusting every private address
-// (the old default) meant that in Docker, Kubernetes or any LAN - where
+// (the old default) meant that in Docker, a container network or any LAN - where
 // every peer is private - any same-segment client could forge
 // X-Forwarded-For and rewrite the client IP the access log (and any
 // IP-based decision) reports. A proxy on another host is listed
@@ -678,6 +707,31 @@ func (srv *FiberServer) Metadata() utils.Metadata {
 // App returns the app.
 func (srv *FiberServer) App() *fiber.App {
 	return srv.app
+}
+
+// Use appends caller middleware. It must be called before Start and before
+// Handle: Fiber matches routes in registration order, so a Use after a route
+// would be shadowed by that route.
+func (srv *FiberServer) Use(middleware ...fiber.Handler) error {
+	if len(middleware) == 0 {
+		return nil
+	}
+
+	srv.Lock()
+	defer srv.Unlock()
+
+	if srv.running || srv.stopping {
+		return server.ErrServerRunning
+	}
+
+	args := make([]any, len(middleware))
+	for i, handler := range middleware {
+		args[i] = handler
+	}
+
+	srv.app.Use(args...)
+
+	return nil
 }
 
 // Handle registers handlers.

@@ -149,10 +149,31 @@ func EnsureStatus(status, bit int64) bool {
 	return (status & (1 << bit)) != 0
 }
 
+// Order is one sort key of a list query.
+//
+// Column is matched against an allowlist by the caller that builds the
+// query and is never concatenated into SQL: a client-supplied column name
+// is an injection point. Desc selects DESC instead of the ASC default.
+type Order struct {
+	Column string
+	Desc   bool
+}
+
 // Database query, list filter.
 type ListFilter struct {
-	Offset     int64
-	Limit      int64
+	Offset int64
+	Limit  int64
+
+	// Order holds typed sort keys. Populate it from an allowlist of
+	// sortable columns; a model consults it before OrderExprs.
+	Order []Order
+
+	// OrderExprs holds raw SQL ORDER BY expressions, consulted only when
+	// Order is empty.
+	//
+	// Deprecated: raw SQL. Anything a caller can influence must not reach
+	// an expression string; use Order with an allowlist instead. Kept so
+	// existing callers keep compiling and ordering.
 	OrderExprs []string
 }
 

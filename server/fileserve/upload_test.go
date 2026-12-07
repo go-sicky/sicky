@@ -62,6 +62,37 @@ func TestUploadConfigRejectsLimitAboveBody(t *testing.T) {
 	}
 }
 
+func TestUploadConfigRejectsPublicServeWithoutAllowList(t *testing.T) {
+	cfg := (&UploadConfig{
+		Prefix:      "/upload",
+		Dir:         t.TempDir(),
+		ServePrefix: "/uploads",
+	}).Ensure(0)
+
+	if err := cfg.Validate(0); !errors.Is(err, ErrUploadUnsafeServe) {
+		t.Fatalf("expected ErrUploadUnsafeServe, got %v", err)
+	}
+
+	cfg.AllowUnsafeServe = true
+	if err := cfg.Validate(0); err != nil {
+		t.Fatalf("allow_unsafe_serve must opt out: %v", err)
+	}
+}
+
+func TestInlineSafe(t *testing.T) {
+	for _, name := range []string{"a.png", "a.JPG", "a.jpeg", "a.gif", "a.webp", "a.avif", "a.bmp", "a.ico"} {
+		if !InlineSafe(name) {
+			t.Errorf("%q must be inline-safe", name)
+		}
+	}
+
+	for _, name := range []string{"a.html", "a.svg", "a.xml", "a.js", "a.pdf", "a"} {
+		if InlineSafe(name) {
+			t.Errorf("%q must not be inline-safe", name)
+		}
+	}
+}
+
 func TestUploadConfigRejectsBadLayout(t *testing.T) {
 	layout := "../escape"
 
@@ -120,8 +151,9 @@ func TestUploaderSave(t *testing.T) {
 func TestUploaderServeURL(t *testing.T) {
 	dir := t.TempDir()
 	uploader := newTestUploader(t, &UploadConfig{
-		Dir:         dir,
-		ServePrefix: "/uploads",
+		Dir:              dir,
+		ServePrefix:      "/uploads",
+		AllowUnsafeServe: true,
 	})
 
 	file, err := uploader.Save(context.Background(), "a.bin", "", strings.NewReader("x"), 0)
@@ -276,7 +308,7 @@ func TestValidateMounts(t *testing.T) {
 		t.Fatal("upload prefix colliding with a static mount must fail")
 	}
 
-	upload = (&UploadConfig{Prefix: "/upload", Dir: dir, ServePrefix: "/assets"}).Ensure(0)
+	upload = (&UploadConfig{Prefix: "/upload", Dir: dir, ServePrefix: "/assets", AllowUnsafeServe: true}).Ensure(0)
 	if err := ValidateMounts([]*StaticConfig{static}, upload, 0); err == nil {
 		t.Fatal("serve_prefix colliding with a static mount must fail")
 	}

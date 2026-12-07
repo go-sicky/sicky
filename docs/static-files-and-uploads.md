@@ -79,12 +79,13 @@ Both `server/http` and `server/fiber` accept the same blocks:
 | `max_files` | `1` | More file parts than this is a 400. |
 | `max_total_bytes` | effective `body_limit` | An explicit value larger than `body_limit` fails `Start()` with `ErrUploadExceedsBodyLimit`. |
 | `max_file_bytes` | `min(10 MiB, max_total_bytes)` | Per-file cap; the effective limit is narrowed by the remaining request budget. |
-| `allowed_extensions` | empty | Lowercased, leading `.` added automatically. Empty means no extension restriction. |
-| `allowed_mime_prefixes` | empty | Matched against the sniffed media type. Empty means no MIME restriction. |
+| `allowed_extensions` | empty | Lowercased, leading `.` added automatically. Empty means no extension restriction; a public `serve_prefix` requires this or `allowed_mime_prefixes`. |
+| `allowed_mime_prefixes` | empty | Matched against the sniffed media type. Empty means no MIME restriction; see the `serve_prefix` requirement above. |
 | `date_layout` | `"2006/01/02"` | Pointer: `null`/omitted selects the default, an explicit `""` stores files flat. |
 | `create_dir` | `true` | Pointer: an explicit `false` fails `Start()` when the directory does not exist. |
-| `serve_prefix` | empty | Empty keeps uploaded files private. Non-empty adds a read-only static mount at that prefix. |
+| `serve_prefix` | empty | Empty keeps uploaded files private. Non-empty adds a read-only static mount at that prefix and requires an allow list unless `allow_unsafe_serve` is set. |
 | `serve_cache_control` | `public, max-age=86400` | Cache policy of the generated read-only mount. |
+| `allow_unsafe_serve` | `false` | Explicit opt-out: permits a public `serve_prefix` with no type allow list. `Start()` logs a warning and uploaded HTML/SVG remain dangerous. |
 
 Prefix collisions (between mounts, the upload endpoint and `serve_prefix`) fail
 `Start()`. A missing static directory also fails `Start()`; upload directories
@@ -166,6 +167,14 @@ Success response (`utils.WrapHTTPResponse`):
 - Dotfiles are denied by default, in the handler and in directory listings.
 - Upload filenames are server-generated; the client name is display-only.
 - Extension and sniffed-MIME allow lists are both enforced when configured.
+  A public `serve_prefix` refuses to start with both lists empty unless
+  `allow_unsafe_serve` explicitly acknowledges the risk.
+- Uploaded files served through `serve_prefix` are marked untrusted: responses
+  carry `Content-Security-Policy: sandbox`, and everything except a small
+  raster-image allow list is sent with `Content-Disposition: attachment`.
+  An uploaded HTML/SVG document therefore cannot execute on the application's
+  origin. This is defence in depth, not a substitute for serving user content
+  from a separate origin.
 - `upload` has **no built-in authentication**. `Start()` logs a warning; deploy
   it behind an auth middleware or gateway. Uploaded files are private unless
   `serve_prefix` explicitly exposes a read-only mount.
@@ -229,7 +238,9 @@ on a segment boundary). See [`metrics.md`](metrics.md).
 - Pre-create static directories (or expect `Start()` to fail). Upload
   directories are created when `create_dir` is true.
 - Put the upload endpoint behind auth; there is no built-in token.
-- Uploaded files are private until `serve_prefix` is set.
+- Uploaded files are private until `serve_prefix` is set. When it is set,
+  configure `allowed_extensions` or `allowed_mime_prefixes`; otherwise `Start()`
+  fails unless `allow_unsafe_serve` is deliberately enabled.
 - Mounts register once on the first `Start()`; changing static/upload
   configuration requires a process restart, not just a config reload.
 - Files are re-stat'ed per request; replacing a file is visible immediately and

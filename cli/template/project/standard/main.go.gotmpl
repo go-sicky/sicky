@@ -48,7 +48,7 @@ func main() {
 			Callback: initdb,
 		},
 {{end}}	); err != nil {
-		if errors.Is(err, sicky.ErrVersionShown) {
+		if errors.Is(err, sicky.ErrVersionShown) || errors.Is(err, sicky.ErrHelpShown) {
 			return
 		}
 
@@ -117,20 +117,14 @@ func main() {
 	}
 }
 {{if .Models}}
-// initdb creates the uuid-ossp extension and every model's table, then exits
-// so the process does not proceed to serve. It runs from the --initdb flag
-// after infrastructure initialization.
+// initdb creates every model's table, then exits so the process does not
+// proceed to serve. It runs from the --initdb flag after infrastructure
+// initialization.
 func initdb() error {
 	ctx := context.Background()
 
 	if infra.GetBun() == nil {
 		logger.Logger.FatalContext(ctx, "database connection is not initialized")
-	}
-
-	// uuid_generate_v4() comes from uuid-ossp, which a clean PostgreSQL
-	// database does not have installed.
-	if _, err := infra.GetBun().ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS "uuid-ossp"`); err != nil {
-		return err
 	}
 
 {{range .Models}}	if err := (model.{{.ExportedName}}{}).InitDB(ctx, false); err != nil {

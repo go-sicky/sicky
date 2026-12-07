@@ -1191,13 +1191,14 @@ func hasInitDBFlagSwitch(call *ast.CallExpr) bool {
 	return false
 }
 
-// isHTTPNewAssignment matches `httpSrv := srvHTTP.New(...)`.
+// isHTTPNewAssignment matches `httpSrv := srvHTTP.New(...)` and the optional
+// error-returning form `httpSrv, err := srvHTTP.NewWithError(...)`.
 func isHTTPNewAssignment(stmt *ast.AssignStmt) bool {
 	if stmt.Tok != token.DEFINE && stmt.Tok != token.ASSIGN {
 		return false
 	}
 
-	if len(stmt.Lhs) != 1 || len(stmt.Rhs) != 1 {
+	if len(stmt.Lhs) < 1 || len(stmt.Lhs) > 2 || len(stmt.Rhs) != 1 {
 		return false
 	}
 
@@ -1206,14 +1207,24 @@ func isHTTPNewAssignment(stmt *ast.AssignStmt) bool {
 		return false
 	}
 
+	if len(stmt.Lhs) == 2 {
+		errIdent, ok := stmt.Lhs[1].(*ast.Ident)
+		if !ok || errIdent.Name != "err" {
+			return false
+		}
+	}
+
 	call, ok := stmt.Rhs[0].(*ast.CallExpr)
 	if !ok {
 		return false
 	}
 
 	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
 
-	return ok && selector.Sel.Name == "New"
+	return selector.Sel.Name == "New" || selector.Sel.Name == "NewWithError"
 }
 
 // isHTTPHandleCall matches `httpSrv.Handle(...)`.

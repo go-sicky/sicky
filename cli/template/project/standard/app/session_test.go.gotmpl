@@ -1,0 +1,69 @@
+package app
+
+import (
+	"testing"
+	"time"
+)
+
+func testConfig() *ConfigDef {
+	return (&ConfigDef{
+		SessionSecret: "test-session-secret",
+		SessionTTL:    time.Hour,
+	}).Ensure()
+}
+
+func TestSessionRoundTrip(t *testing.T) {
+	old := Config
+	Config = testConfig()
+
+	t.Cleanup(func() { Config = old })
+
+	token, err := IssueSession("alice")
+	if err != nil {
+		t.Fatalf("IssueSession: %v", err)
+	}
+
+	if !CheckSession(token) {
+		t.Fatal("a freshly issued token must verify")
+	}
+
+	if CheckSession(token + "x") {
+		t.Fatal("a tampered token must not verify")
+	}
+}
+
+func TestSessionExpires(t *testing.T) {
+	old := Config
+	Config = testConfig()
+
+	t.Cleanup(func() { Config = old })
+
+	token, err := issueSessionAt("alice", time.Now().Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("issueSessionAt: %v", err)
+	}
+
+	if CheckSession(token) {
+		t.Fatal("an expired token must not verify")
+	}
+}
+
+func TestDeleteSessionRevokes(t *testing.T) {
+	old := Config
+	Config = testConfig()
+
+	t.Cleanup(func() { Config = old })
+
+	token, err := IssueSession("alice")
+	if err != nil {
+		t.Fatalf("IssueSession: %v", err)
+	}
+
+	if !DeleteSession(token) {
+		t.Fatal("DeleteSession rejected a valid token")
+	}
+
+	if CheckSession(token) {
+		t.Fatal("a revoked token must not verify")
+	}
+}

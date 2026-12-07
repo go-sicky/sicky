@@ -1,12 +1,38 @@
 package app
 
+import (
+	"strings"
+	"time"
+
+	"github.com/go-sicky/sicky/logger"
+	"github.com/go-sicky/sicky/utils"
+)
+
+// DefaultSessionTTL is how long an issued access token stays valid when the
+// configuration does not set session_ttl.
+const DefaultSessionTTL = 24 * time.Hour
+
 // ConfigDef contains the application-level settings that are not part of
 // the sicky framework configuration. Credentials stay empty by default: a
 // scaffold must not ship a working login.
 type ConfigDef struct {
 	AdminUsername string `json:"admin_username" mapstructure:"admin_username" yaml:"admin_username"`
+	// AdminPassword is the development-only plaintext fallback. Prefer
+	// AdminPasswordHash; the service refuses a plaintext comparison unless
+	// this field is explicitly set.
 	AdminPassword string `json:"admin_password" mapstructure:"admin_password" yaml:"admin_password"`
-	GeneralToken  string `json:"general_token"  mapstructure:"general_token"  yaml:"general_token"`
+	// AdminPasswordHash is a bcrypt hash. Generate one with
+	// `sicky config hash-password <password>`.
+	AdminPasswordHash string `json:"admin_password_hash" mapstructure:"admin_password_hash" yaml:"admin_password_hash"`
+	// SessionSecret signs the stateless access tokens. Empty asks Ensure
+	// for an ephemeral secret: sessions then stop working after a restart.
+	SessionSecret string `json:"session_secret" mapstructure:"session_secret" yaml:"session_secret"`
+	// SessionTTL bounds a token's lifetime. Zero selects DefaultSessionTTL.
+	SessionTTL time.Duration `json:"session_ttl" mapstructure:"session_ttl" yaml:"session_ttl"`
+	// GeneralToken is a static bearer token accepted by validateSession.
+	// It is an escape hatch for service-to-service calls, not a user
+	// session: leave it empty to disable it.
+	GeneralToken string `json:"general_token" mapstructure:"general_token" yaml:"general_token"`
 }
 
 // Ensure returns a usable configuration, allocating an empty one when the
@@ -14,6 +40,16 @@ type ConfigDef struct {
 func (c *ConfigDef) Ensure() *ConfigDef {
 	if c == nil {
 		c = &ConfigDef{}
+	}
+
+	c.SessionTTL = utils.NormalizeDuration(c.SessionTTL)
+	if c.SessionTTL <= 0 {
+		c.SessionTTL = DefaultSessionTTL
+	}
+
+	if strings.TrimSpace(c.SessionSecret) == "" {
+		c.SessionSecret = utils.RandomString(64)
+		logger.Logger.Warn("app.session_secret is empty; generated an ephemeral secret, sessions will not survive a restart")
 	}
 
 	return c

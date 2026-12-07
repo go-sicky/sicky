@@ -42,6 +42,45 @@ func TestGuardNoTokenLoopbackOnly(t *testing.T) {
 	}
 }
 
+func TestProtectMetricsWrapsMetricsHandler(t *testing.T) {
+	m := NewManager(&ManagerConfig{
+		Address:        "127.0.0.1:0",
+		ProtectMetrics: true,
+		AuthToken:      "secret",
+	}, "app", "v1")
+
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	defer func() {
+		if err := m.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	}()
+
+	h := m.Server().Handler
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
+	req.RemoteAddr = "8.8.8.8:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("external /metrics without token = %d, want 401", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
+	req.RemoteAddr = "8.8.8.8:1234"
+	req.Header.Set("Authorization", "Bearer secret")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("external /metrics with token = %d, want 200", rec.Code)
+	}
+}
+
 func TestHealthCustomCheckers(t *testing.T) {
 	m := NewManager(nil, "app", "v1")
 	RegisterHealthChecker("biz-ok", func(ctx context.Context) error { return nil })

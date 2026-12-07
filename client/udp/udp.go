@@ -32,6 +32,7 @@ package udp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 
@@ -127,12 +128,27 @@ func (clt *UDPClient) Connect() error {
 		return nil
 	}
 
-	conn, err := net.DialUDP("udp", nil, clt.addr)
+	ctx := clt.ctx
+	if clt.config.DialTimeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, clt.config.DialTimeout)
+		defer cancel()
+	}
+
+	conn, err := (&net.Dialer{Timeout: clt.config.DialTimeout}).DialContext(ctx, "udp", clt.addr.String())
 	if err != nil {
 		return err
 	}
 
-	clt.conn = conn
+	udpConn, ok := conn.(*net.UDPConn)
+	if !ok {
+		_ = conn.Close()
+
+		return errors.New("udp client: dial returned a non-UDP connection")
+	}
+
+	clt.conn = udpConn
 	clt.connected = true
 
 	return nil
@@ -147,13 +163,22 @@ func (clt *UDPClient) Disconnect() error {
 	}
 
 	err := clt.conn.Close()
-	if err != nil {
-		return err
-	}
-
+	clt.conn = nil
 	clt.connected = false
 
-	return nil
+	return err
+}
+
+// Conn returns the live connection, or nil when the client is not connected.
+// The caller owns framing and reconnection: the framework only dials and
+// closes, so encoding, datagram layout, keepalives and redialling are the
+// caller's responsibility. Close through Disconnect; closing the returned
+// socket directly leaves the client reporting itself connected.
+func (clt *UDPClient) Conn() *net.UDPConn {
+	clt.mu.Lock()
+	defer clt.mu.Unlock()
+
+	return clt.conn
 }
 
 // Call implements client.Client and always fails: the signature carries no

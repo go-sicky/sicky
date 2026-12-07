@@ -42,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 	"unicode"
 
 	"github.com/spf13/pflag"
@@ -71,7 +72,11 @@ type newContext struct {
 	// Models is the resource list --model asked for. A non-empty list is
 	// what enables bun: config infra, MustInfra and the --initdb flag are
 	// all conditional on it.
-	Models    []modelSpec
+	Models []modelSpec
+	// Dialect is the SQL dialect the per-model migrations and bun struct
+	// tags render for (--dialect). newRun stores the normalized value;
+	// normalizeNewContext fills postgres for contexts built directly.
+	Dialect   string
 	OutputDir string
 	// Optional scaffolding hints used by `sicky config init` and
 	// `sicky generate config/docker`. Kept for compat; templates
@@ -111,6 +116,13 @@ func normalizeNewContext(nc *newContext) error {
 		nc.Type = "standard"
 	}
 
+	// The migration templates branch on the dialect by name; an empty value
+	// would fall through to postgres in the SQL but leave the bun tags to
+	// the same default, so fill it explicitly and keep one value in play.
+	if nc.Dialect == "" {
+		nc.Dialect = "postgres"
+	}
+
 	return nil
 }
 
@@ -124,6 +136,7 @@ func newRun(args []string) int {
 	httpFlag := fs.Bool("http", false, "Add net/http (bunrouter) server")
 	noAuthFlag := fs.Bool("no-auth", false, "Skip the auth/session example")
 	modelFlag := fs.StringSlice("model", nil, "Generate bun models (comma separated)")
+	dialectFlag := fs.String("dialect", "postgres", "SQL dialect for --model migrations: postgres|mysql|sqlite|mssql|dameng")
 	forceFlag := fs.Bool("force", false, "Overwrite an existing non-empty project directory")
 	licenseFlag := fs.String("license", "", "License: MIT, Apache-2.0, GPL-3.0, BSD-3-Clause, Commercial")
 	authorFlag := fs.String("author", "", `Author stamped on file headers, e.g. "Jane Doe <jane@example.com>"`)
@@ -160,6 +173,19 @@ func newRun(args []string) int {
 
 		return 1
 	}
+
+	// The dialect is checked before the prompt and before the first
+	// directory is created: the migration templates have no fallback branch,
+	// so an unsupported value must not reach scaffoldProject and leave a
+	// project carrying a migration for the wrong database.
+	dialect, err := normalizeDialect(*dialectFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sicky new: %s\n", err.Error())
+
+		return 1
+	}
+
+	nc.Dialect = dialect
 
 	interactivePrompt(fs, nc)
 
@@ -314,7 +340,7 @@ func interactivePrompt(fs *pflag.FlagSet, nc *newContext) {
 	case "mcp":
 		nc.WithGRPC = false
 		if askFiber {
-			fmt.Print("  ? Add Fiber server (for SSE transport)? [Y/n]: ")
+			fmt.Print("  ? Add Fiber server (ping endpoint alongside MCP)? [Y/n]: ")
 			input, _ := reader.ReadString('\n')
 			input = strings.TrimSpace(input)
 			if strings.EqualFold(input, "n") || strings.EqualFold(input, "no") {
@@ -325,7 +351,7 @@ func interactivePrompt(fs *pflag.FlagSet, nc *newContext) {
 		}
 
 		if askHTTP {
-			fmt.Print("  ? Add net/http server (for SSE transport)? [y/N]: ")
+			fmt.Print("  ? Add net/http server (ping endpoint alongside MCP)? [y/N]: ")
 			input, _ := reader.ReadString('\n')
 			input = strings.TrimSpace(input)
 			if strings.EqualFold(input, "y") || strings.EqualFold(input, "yes") {
@@ -551,8 +577,14 @@ func scaffoldProject(dir string, nc *newContext, force bool) (err error) {
 	// Directories are created only for the files that will actually be
 	// written: an HTTP-less project must not gain empty layering directories.
 	if nc.Type == "standard" {
-		if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
-			return err
+		// migrations/ and cmd/migrate/ follow the standard type rather than
+		// the model list: a project can create its first migration before it
+		// has a model, and `sicky migrate create --go` needs the package that
+		// declares Migrations.
+		for _, sub := range []string{"app", "migrations", filepath.Join("cmd", "migrate")} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -620,6 +652,12 @@ func scaffoldProject(dir string, nc *newContext, force bool) (err error) {
 		// standard layering and has no mcp/interactive counterpart.
 		{path: filepath.Join(dir, "README.md"), template: "template/doc/readme.md.gotmpl"},
 		{path: filepath.Join(dir, "AGENTS.md"), template: "template/project/standard/AGENTS.md.gotmpl", skip: func(nc *newContext) bool { return nc.Type != "standard" }},
+		// Migrations: the package that declares the project's migration set,
+		// and the command that runs it. `sicky migrate` stays SQL-only because
+		// the CLI is a separate binary and cannot import this project, so a
+		// standard project carries its own Go-aware runner.
+		{path: filepath.Join(dir, "migrations", "migrations.go"), template: "template/project/standard/migrations/migrations.go.gotmpl", brief: "This file declares the project's migration set.", skip: func(nc *newContext) bool { return nc.Type != "standard" }},
+		{path: filepath.Join(dir, "cmd", "migrate", "main.go"), template: "template/project/standard/cmd/migrate/main.go.gotmpl", brief: "This file runs the project's database migrations.", skip: func(nc *newContext) bool { return nc.Type != "standard" }},
 		{path: filepath.Join(dir, "handler", "fiber.go"), template: "template/project/" + nc.Type + "/handler/fiber.go.gotmpl", brief: "This file defines the Fiber HTTP handlers.", skip: func(nc *newContext) bool { return !nc.WithFiber }},
 		{path: filepath.Join(dir, "handler", "http.go"), template: "template/project/" + nc.Type + "/handler/http.go.gotmpl", brief: "This file defines the net/http handlers.", skip: func(nc *newContext) bool { return !nc.WithHTTP }},
 		{path: filepath.Join(dir, "handler", "grpc.go"), template: "template/project/" + nc.Type + "/handler/grpc.go.gotmpl", brief: "This file defines the gRPC handlers.", skip: func(nc *newContext) bool { return !nc.WithGRPC }},
@@ -629,13 +667,15 @@ func scaffoldProject(dir string, nc *newContext, force bool) (err error) {
 		// --no-auth removes. The request/response aggregation files stay
 		// without auth: `sicky generate model` appends to them.
 		{path: filepath.Join(dir, "app", "config.go"), template: "template/project/standard/app/config.go.gotmpl", brief: "This file contains the application configuration.", skip: func(nc *newContext) bool { return nc.Type != "standard" }},
-		{path: filepath.Join(dir, "app", "session.go"), template: "template/project/standard/app/session.go.gotmpl", brief: "This file manages in-memory access tokens.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithAuth }},
+		{path: filepath.Join(dir, "app", "session.go"), template: "template/project/standard/app/session.go.gotmpl", brief: "This file issues and verifies signed access tokens.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithAuth }},
+		{path: filepath.Join(dir, "app", "session_test.go"), template: "template/project/standard/app/session_test.go.gotmpl", brief: "This file tests signed access tokens.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithAuth }},
 		{path: filepath.Join(dir, "handler", "auth.http.go"), template: "template/project/standard/handler/auth.http.go.gotmpl", brief: "This file defines the authentication HTTP handlers.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithHTTP || !nc.WithAuth }},
 		{path: filepath.Join(dir, "handler", "request", "http.go"), template: "template/project/standard/handler/request/http.go.gotmpl", brief: "This file contains the HTTP request payloads.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithHTTP }, extra: requestDecls},
 		{path: filepath.Join(dir, "handler", "response", "http.go"), template: "template/project/standard/handler/response/http.go.gotmpl", brief: "This file contains the HTTP response codes and payloads.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithHTTP }, extra: responseDecls},
 		{path: filepath.Join(dir, "service", "auth.go"), template: "template/project/standard/service/auth.go.gotmpl", brief: "This file defines the authentication service.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithHTTP || !nc.WithAuth }},
+		{path: filepath.Join(dir, "service", "auth_test.go"), template: "template/project/standard/service/auth_test.go.gotmpl", brief: "This file tests the authentication service.", skip: func(nc *newContext) bool { return nc.Type != "standard" || !nc.WithHTTP || !nc.WithAuth }},
 		// MCP service handler (Tools/Resources/Prompts) is independent of
-		// the SSE transport servers and always rendered for mcp projects.
+		// the HTTP transport servers and always rendered for mcp projects.
 		{path: filepath.Join(dir, "handler", "handler.go"), template: "template/project/mcp/handler/handler.go.gotmpl", brief: "This file defines the MCP tool, resource and prompt handlers.", skip: func(nc *newContext) bool { return nc.Type != "mcp" }},
 		{path: filepath.Join(dir, "Makefile"), template: "template/project/shared/Makefile.gotmpl"},
 		{path: filepath.Join(dir, "Dockerfile"), template: "template/project/shared/Dockerfile.gotmpl"},
@@ -647,8 +687,16 @@ func scaffoldProject(dir string, nc *newContext, force bool) (err error) {
 	// One full resource per model: model, service and HTTP handler. The DTO
 	// declarations were folded into the aggregated files above; every file
 	// still takes the same header/footer/format path.
-	for _, m := range nc.Models {
-		data := modelTemplateData{modelSpec: m, Module: nc.Module, WithAuth: nc.WithAuth}
+	migrationBase := time.Now()
+
+	for i, m := range nc.Models {
+		data := modelTemplateData{modelSpec: m, Module: nc.Module, WithAuth: nc.WithAuth, Dialect: nc.Dialect, dialectTemplateData: dialectTemplate(nc.Dialect, m.Table)}
+		// Bun uses the leading timestamp as the migration ID, not only as a
+		// sort key. Models generated in one run must therefore get distinct
+		// timestamps; a shared prefix plus an index in the comment is read as
+		// one migration with two conflicting comments.
+		migrationName := fmt.Sprintf("%s_%s", migrationBase.Add(time.Duration(i)*time.Second).Format("20060102150405"), m.Table)
+
 		files = append(files,
 			scaffoldFile{
 				path:     filepath.Join(dir, "model", m.Name+".go"),
@@ -666,6 +714,16 @@ func scaffoldProject(dir string, nc *newContext, force bool) (err error) {
 				path:     filepath.Join(dir, "handler", m.Name+".http.go"),
 				template: "template/entity/handler.http.go.gotmpl",
 				brief:    "This file defines the HTTP handlers for the " + m.Name + " resource.",
+				data:     data,
+			},
+			scaffoldFile{
+				path:     filepath.Join(dir, "migrations", migrationName+".up.sql"),
+				template: "template/entity/migration.up.sql.gotmpl",
+				data:     data,
+			},
+			scaffoldFile{
+				path:     filepath.Join(dir, "migrations", migrationName+".down.sql"),
+				template: "template/entity/migration.down.sql.gotmpl",
 				data:     data,
 			},
 		)

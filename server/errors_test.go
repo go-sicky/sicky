@@ -13,10 +13,13 @@ import (
 	"testing"
 
 	cltGRPC "github.com/go-sicky/sicky/client/grpc"
+	cltHTTP "github.com/go-sicky/sicky/client/http"
 	"github.com/go-sicky/sicky/server"
 	srvFiber "github.com/go-sicky/sicky/server/fiber"
 	srvGRPC "github.com/go-sicky/sicky/server/grpc"
 	srvHTTP "github.com/go-sicky/sicky/server/http"
+	srvTCP "github.com/go-sicky/sicky/server/tcp"
+	srvUDP "github.com/go-sicky/sicky/server/udp"
 	srvWS "github.com/go-sicky/sicky/server/websocket"
 )
 
@@ -33,6 +36,7 @@ func TestIncompleteTLSConfigIsOneValueAcrossImplementations(t *testing.T) {
 		"server/fiber":     srvFiber.ErrIncompleteTLSConfig,
 		"server/websocket": srvWS.ErrIncompleteTLSConfig,
 		"client/grpc":      cltGRPC.ErrIncompleteTLSConfig,
+		"client/http":      cltHTTP.ErrIncompleteTLSConfig,
 	}
 
 	for from, err := range aliases {
@@ -62,11 +66,12 @@ func TestIncompleteTLSConfigMatchesThroughTheAbstraction(t *testing.T) {
 	}
 
 	for from, impl := range map[string]error{
-		"http":      srvHTTP.ErrIncompleteTLSConfig,
-		"grpc":      srvGRPC.ErrIncompleteTLSConfig,
-		"fiber":     srvFiber.ErrIncompleteTLSConfig,
-		"websocket": srvWS.ErrIncompleteTLSConfig,
-		"client":    cltGRPC.ErrIncompleteTLSConfig,
+		"http":        srvHTTP.ErrIncompleteTLSConfig,
+		"grpc":        srvGRPC.ErrIncompleteTLSConfig,
+		"fiber":       srvFiber.ErrIncompleteTLSConfig,
+		"websocket":   srvWS.ErrIncompleteTLSConfig,
+		"client-grpc": cltGRPC.ErrIncompleteTLSConfig,
+		"client-http": cltHTTP.ErrIncompleteTLSConfig,
 	} {
 		if !errors.Is(impl, server.ErrIncompleteTLSConfig) {
 			t.Errorf("%s: does not match server.ErrIncompleteTLSConfig", from)
@@ -83,6 +88,45 @@ func TestIncompleteTLSConfigMessageNamesBothFields(t *testing.T) {
 	for _, want := range []string{"tls_cert_pem", "tls_key_pem"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message %q must name %q so the operator knows which field to fix", msg, want)
+		}
+	}
+}
+
+// Every constructor reports an unresolvable address through NewWithError
+// instead of letting logger.Fatal terminate the process.
+func TestConstructorsReturnInvalidAddress(t *testing.T) {
+	const bad = "127.0.0.1:not-a-port"
+
+	checks := map[string]func() error{
+		"http": func() error {
+			_, err := srvHTTP.NewWithError(nil, &srvHTTP.Config{Address: bad})
+			return err
+		},
+		"fiber": func() error {
+			_, err := srvFiber.NewWithError(nil, &srvFiber.Config{Address: bad})
+			return err
+		},
+		"grpc": func() error {
+			_, err := srvGRPC.NewWithError(nil, &srvGRPC.Config{Address: bad})
+			return err
+		},
+		"tcp": func() error {
+			_, err := srvTCP.NewWithError(nil, &srvTCP.Config{Address: bad})
+			return err
+		},
+		"udp": func() error {
+			_, err := srvUDP.NewWithError(nil, &srvUDP.Config{Address: bad})
+			return err
+		},
+		"websocket": func() error {
+			_, err := srvWS.NewWithError(nil, &srvWS.Config{Address: bad})
+			return err
+		},
+	}
+
+	for name, check := range checks {
+		if err := check(); !errors.Is(err, server.ErrInvalidAddress) {
+			t.Errorf("%s: err = %v, want server.ErrInvalidAddress", name, err)
 		}
 	}
 }

@@ -45,6 +45,8 @@ const (
 	labelInfra     = "infra"
 	labelComponent = "component"
 	labelService   = "service"
+	labelPrimitive = "primitive"
+	labelTool      = "tool"
 )
 
 var (
@@ -409,11 +411,12 @@ var (
 		},
 		[]string{labelComponent},
 	)
-	// ConfigReloadsTotal counts SIGHUP reload handler outcomes.
+	// ConfigReloadsTotal counts configuration reload outcomes, including
+	// the framework pass Reload performs and every SIGHUP callback.
 	ConfigReloadsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "sicky_config_reloads_total",
-			Help: "Number of config reload handler outcomes by result.",
+			Help: "Number of config reload outcomes (framework pass and callbacks) by result.",
 		},
 		[]string{labelResult},
 	)
@@ -424,6 +427,51 @@ var (
 			Help: "Number of service start outcomes by service and result.",
 		},
 		[]string{labelService, labelResult},
+	)
+
+	// Resilience Metrics.
+
+	// ResilienceDecisionsTotal counts adapter decisions/outcomes. primitive
+	// is the fixed set limit/breaker/bulkhead/retry; result is one of
+	// allow/reject/success/failure/retry.
+	ResilienceDecisionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sicky_resilience_decisions_total",
+			Help: "Number of resilience adapter decisions by primitive and result.",
+		},
+		[]string{labelPrimitive, labelResult},
+	)
+	// ResilienceDurationSeconds observes adapter decision latency (limit,
+	// bulkhead), guarded call latency (breaker) or total call latency (retry).
+	ResilienceDurationSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "sicky_resilience_duration_seconds",
+			Help:    "Resilience adapter latency by primitive.",
+			Buckets: DefaultBuckets,
+		},
+		[]string{labelPrimitive},
+	)
+
+	// MCP Metrics.
+
+	// MCPToolCallsTotal counts tool call outcomes. result is a fixed set
+	// (ok, error, panic); tool names come from registered handlers, never
+	// from requests, so the label cardinality is bounded by the handler set.
+	MCPToolCallsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sicky_mcp_tool_calls_total",
+			Help: "Number of MCP tool call outcomes by tool and result.",
+		},
+		[]string{labelTool, labelResult},
+	)
+	// MCPToolDurationSeconds observes tool handler latency.
+	MCPToolDurationSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "sicky_mcp_tool_duration_seconds",
+			Help:    "MCP tool handler latency by tool.",
+			Buckets: DefaultBuckets,
+		},
+		[]string{labelTool},
 	)
 )
 
@@ -641,6 +689,8 @@ var (
 	brokerHndCache  = newPairCache(BrokerHandlerTotal, BrokerHandlerDuration, 3, 2)
 	jobRunCache     = newPairCache(JobRunsTotal, JobRunDuration, 3, 1)
 	registryOpCache = newPairCache(RegistryOpsTotal, RegistryOpDuration, 3, 2)
+	resilienceCache = newPairCache(ResilienceDecisionsTotal, ResilienceDurationSeconds, 2, 1)
+	mcpToolCache    = newPairCache(MCPToolCallsTotal, MCPToolDurationSeconds, 2, 1)
 )
 
 // ObserveInfraOp records one infra operation (counter + histogram).
@@ -730,6 +780,33 @@ func ObserveRegistryOp(backend, op string, start time.Time, err error) {
 
 	counter.Inc()
 	observer.Observe(time.Since(start).Seconds())
+}
+
+// ObserveResilience records one resilience adapter observation: the decision
+// counter and its sibling duration histogram.
+//
+// primitive is a closed set ("limit", "breaker", "bulkhead", "retry") and
+// result is one of "allow", "reject", "success", "failure" or "retry". Both
+// come from the resilience package, never from a request, so the label
+// cardinality stays bounded.
+func ObserveResilience(primitive, result string, d time.Duration) {
+	counter, observer := resilienceCache.resolve(primitive, result, "", "")
+
+	counter.Inc()
+	observer.Observe(d.Seconds())
+}
+
+// ObserveMCPTool records one MCP tool call: the outcome counter and the
+// handler-latency histogram.
+//
+// tool comes from the registered handler set, not from a request, and result
+// is a closed set ("ok", "error", "panic"), so the label cardinality stays
+// bounded.
+func ObserveMCPTool(tool, result string, d time.Duration) {
+	counter, observer := mcpToolCache.resolve(tool, result, "", "")
+
+	counter.Inc()
+	observer.Observe(d.Seconds())
 }
 
 // Register registers the collector.
@@ -831,6 +908,12 @@ func init() {
 	Register("sicky_manager_health_check_duration_seconds", ManagerHealthCheckDuration)
 	Register("sicky_config_reloads_total", ConfigReloadsTotal)
 	Register("sicky_service_starts_total", ServiceStartsTotal)
+
+	Register("sicky_resilience_decisions_total", ResilienceDecisionsTotal)
+	Register("sicky_resilience_duration_seconds", ResilienceDurationSeconds)
+
+	Register("sicky_mcp_tool_calls_total", MCPToolCallsTotal)
+	Register("sicky_mcp_tool_duration_seconds", MCPToolDurationSeconds)
 
 	Register("build_info", collectors.NewBuildInfoCollector())
 	Register("go_collector", collectors.NewGoCollector())

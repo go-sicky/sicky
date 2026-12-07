@@ -1,0 +1,230 @@
+// Command migrate applies the project's database migrations.
+//
+// It exists because the framework CLI is a separate binary and cannot import
+// this project: Go migrations live in migrations/migrations.go, so they are run
+// from here. `sicky migrate` remains the SQL-only entry point.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/spf13/pflag"
+
+	"{{.Module}}/migrations"
+	"github.com/go-sicky/sicky"
+	"github.com/go-sicky/sicky/infra"
+	migratepkg "github.com/go-sicky/sicky/migrate"
+)
+
+// migrateStatusReport is the `migrate status --json` payload, matching
+// `sicky migrate status --json` so a script parses either command identically.
+type migrateStatusReport struct {
+	Migrations []migratepkg.Status `json:"migrations"`
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "migrate: %s\n", err.Error())
+
+		os.Exit(1)
+	}
+}
+
+// run parses the subcommand and dispatches it. create needs no database: it
+// only writes a file into the migration directory.
+func run(args []string) error {
+	fs := pflag.NewFlagSet("migrate", pflag.ContinueOnError)
+	configFlag := fs.StringP("config", "C", "config", "Config file base name or path")
+	configType := fs.String("config-type", "json", "Config format")
+	dir := fs.String("dir", migratepkg.DefaultDir, "Migration directory")
+	asGo := fs.Bool("go", false, "Write a Go migration instead of SQL (create only)")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output (status only)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			return nil
+		}
+
+		return err
+	}
+
+	rest := fs.Args()
+	if len(rest) < 1 {
+		return errors.New("missing subcommand: up, down, status or create")
+	}
+
+	sub := strings.ToLower(rest[0])
+
+	if sub == "create" {
+		// --json would have to invent a shape for a subcommand that reports
+		// file paths, so it is refused rather than silently ignored.
+		if *jsonOut {
+			return errors.New("--json only applies to status")
+		}
+
+		if len(rest) < 2 {
+			return errors.New("create: migration name is required")
+		}
+
+		if *asGo {
+			file, err := migratepkg.CreateGo(*dir, rest[1])
+			if err != nil {
+				return err
+			}
+
+			fmt.Printf("  created %s\n", file)
+
+			return nil
+		}
+
+		files, err := migratepkg.Create(*dir, rest[1])
+		if err != nil {
+			return err
+		}
+
+		for _, file := range files {
+			fmt.Printf("  created %s\n", file)
+		}
+
+		return nil
+	}
+
+	switch sub {
+	case "up", "down", "status":
+	default:
+		return fmt.Errorf("unknown subcommand %q", sub)
+	}
+
+	if *asGo {
+		return errors.New("--go only applies to create")
+	}
+
+	if *jsonOut && sub != "status" {
+		return errors.New("--json only applies to status")
+	}
+
+	// sicky.Init parses its own --config/--config-type flags. Hand it a clean
+	// argv: the subcommand flags have already been consumed here.
+	os.Args = []string{os.Args[0], "--config", *configFlag, "--config-type", *configType}
+
+	ctx := context.Background()
+	if err := sicky.Init(&sicky.Options{Context: ctx}); err != nil {
+		if errors.Is(err, sicky.ErrVersionShown) || errors.Is(err, sicky.ErrHelpShown) {
+			return nil
+		}
+
+		return fmt.Errorf("init: %w", err)
+	}
+
+	// Same shape as `sicky migrate`: the framework block may be nested under
+	// the application's own config tree.
+	var cfg struct {
+		Sicky *sicky.Config `json:"sicky" mapstructure:"sicky" yaml:"sicky"`
+	}
+
+	if err := sicky.ConfigUnmarshal(&cfg); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+
+	if cfg.Sicky == nil || cfg.Sicky.Infra == nil || cfg.Sicky.Infra.Bun == nil {
+		return errors.New("sicky.infra.bun is not configured")
+	}
+
+	if _, err := infra.InitBun(cfg.Sicky.Infra.Bun); err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+
+	defer func() {
+		_ = infra.ShutdownBun()
+	}()
+
+	// Passing Migrations is what adds this project's Go migrations to the SQL
+	// files the runner discovers: Bun merges the two by migration name, so the
+	// timestamp prefix orders mixed projects correctly.
+	runner, err := migratepkg.New(infra.GetBun(), *dir, migratepkg.WithMigrations(migrations.Migrations))
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "up":
+		group, upErr := runner.Up(ctx)
+		if upErr != nil {
+			return fmt.Errorf("up: %w", upErr)
+		}
+
+		if group.IsZero() {
+			fmt.Println("  no pending migrations")
+		} else {
+			fmt.Printf("  applied: %s\n", group)
+		}
+	case "down":
+		group, downErr := runner.Down(ctx)
+		if downErr != nil {
+			return fmt.Errorf("down: %w", downErr)
+		}
+
+		if group.IsZero() {
+			fmt.Println("  no applied migrations to roll back")
+		} else {
+			fmt.Printf("  rolled back: %s\n", group)
+		}
+	case "status":
+		statuses, statusErr := runner.Status(ctx)
+		if statusErr != nil {
+			return fmt.Errorf("status: %w", statusErr)
+		}
+
+		if *jsonOut {
+			return printStatusJSON(statuses)
+		}
+
+		if len(statuses) == 0 {
+			fmt.Println("  no migrations discovered")
+
+			return nil
+		}
+
+		for _, status := range statuses {
+			label := "pending"
+			if status.Applied {
+				label = "applied"
+			}
+
+			fmt.Printf("  %-8s %s\n", label, status.Name)
+		}
+	}
+
+	return nil
+}
+
+// printStatusJSON writes the machine-readable form of status, matching
+// `sicky migrate status --json`. An empty discovery encodes as [] rather than
+// null so a consumer can range over the field without a nil check.
+func printStatusJSON(statuses []migratepkg.Status) error {
+	if statuses == nil {
+		statuses = []migratepkg.Status{}
+	}
+
+	data, err := json.MarshalIndent(migrateStatusReport{Migrations: statuses}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("status: %w", err)
+	}
+
+	fmt.Println(string(data))
+
+	return nil
+}
+
+/*
+ * Local variables:
+ * tab-width: 4
+ * c-basic-offset: 4
+ * End:
+ * vim600: sw=4 ts=4 fdm=marker
+ * vim<600: sw=4 ts=4
+ */

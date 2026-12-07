@@ -33,6 +33,8 @@ package grpc
 import (
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/go-sicky/sicky/utils"
 )
 
@@ -118,15 +120,20 @@ type Config struct {
 	// ShutdownTimeout bounds GracefulStop; past the deadline the server
 	// is force-stopped instead of hanging Stop forever.
 	ShutdownTimeout time.Duration `json:"shutdown_timeout" mapstructure:"shutdown_timeout" yaml:"shutdown_timeout"`
-	// DisableReflection hides service descriptors (grpcurl). The zero
-	// value keeps reflection enabled to preserve existing behavior.
-	//
-	// Deprecated: use EnableReflection instead. Reflection is now opt-in
-	// (default off); DisableReflection is only honored for compatibility.
+	// DisableReflection is deprecated. Reflection is opt-in through
+	// EnableReflection (default off); this field is honored only so an old
+	// config that set it to true keeps reflection off.
 	DisableReflection bool `json:"disable_reflection" mapstructure:"disable_reflection" yaml:"disable_reflection"`
 	// EnableReflection explicitly opts into grpc reflection. Default false.
-	EnableReflection bool                `json:"enable_reflection" mapstructure:"enable_reflection" yaml:"enable_reflection"`
-	AccessLogger     *AccessLoggerConfig `json:"access_logger"     mapstructure:"access_logger"     yaml:"access_logger"`
+	EnableReflection bool `json:"enable_reflection" mapstructure:"enable_reflection" yaml:"enable_reflection"`
+	// UnaryInterceptors and StreamInterceptors are Go-only extension points
+	// for application middleware (auth, tenant, resilience). They seed the
+	// same chain that Use/UseStream append to, and run after the built-in
+	// recovery/tracing/access chain, so access logging still observes a
+	// rejection. Configure them before New; Use works before or after Start.
+	UnaryInterceptors  []grpc.UnaryServerInterceptor  `json:"-"             mapstructure:"-"             yaml:"-"`
+	StreamInterceptors []grpc.StreamServerInterceptor `json:"-"             mapstructure:"-"             yaml:"-"`
+	AccessLogger       *AccessLoggerConfig            `json:"access_logger" mapstructure:"access_logger" yaml:"access_logger"`
 }
 
 // DefaultConfig returns the default configuration.

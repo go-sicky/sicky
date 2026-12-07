@@ -17,7 +17,7 @@ import (
 )
 
 // generateFlags carries the common flags shared by all
-// `sicky generate <schematic>` stubs: output dir + force overwrite.
+// `sicky generate <schematic>` stubs: output dir and force overwrite.
 type generateFlags struct {
 	output string
 	force  bool

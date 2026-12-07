@@ -32,6 +32,9 @@ package http
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -54,10 +57,14 @@ type HTTPClient struct {
 
 	tracer trace.Tracer
 
-	// dialClient serves requests that carry a DialFunc. The dial override
-	// travels on the request context, so one client (and one transport)
-	// handles every destination without a per-dial-func cache.
+	// client and dialClient are per-instance: sharing http.DefaultClient
+	// meant one slow downstream (or one global Transport mutation) affected
+	// every client in the process, and there was no timeout at all.
+	client     *http.Client
 	dialClient *http.Client
+
+	// transports are kept so Disconnect can release idle sockets.
+	transports []*http.Transport
 }
 
 // dialContextKey carries the per-request DialFunc into Transport.DialContext.
@@ -89,11 +96,42 @@ func New(opts *client.Options, cfg *Config) *HTTPClient {
 	cfg = cfg.Ensure()
 
 	clt := &HTTPClient{
-		config:     cfg,
-		ctx:        opts.Context,
-		options:    opts,
-		dialClient: newDialClient(),
+		config:  cfg,
+		ctx:     opts.Context,
+		options: opts,
 	}
+
+	if err := cfg.Validate(); err != nil {
+		opts.Logger.ErrorContext(
+			opts.Context,
+			"http client TLS configuration invalid",
+			"client", clt.String(),
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	transport, err := clt.newTransport(false)
+	if err != nil {
+		opts.Logger.ErrorContext(
+			opts.Context,
+			"http client transport setup failed",
+			"client", clt.String(),
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	dialTransport := clt.newDialTransport(transport)
+	clt.client = &http.Client{Transport: transport, Timeout: cfg.Timeout}
+	clt.dialClient = &http.Client{Transport: dialTransport, Timeout: cfg.Timeout}
+	clt.transports = []*http.Transport{transport, dialTransport}
 
 	clt.options.Logger.InfoContext(
 		clt.ctx,
@@ -128,8 +166,13 @@ func (clt *HTTPClient) Connect() error {
 	return nil
 }
 
-// Disconnect disconnects from the backend.
+// Disconnect closes idle connections. The client remains usable: a later
+// request dials a new connection.
 func (clt *HTTPClient) Disconnect() error {
+	for _, transport := range clt.transports {
+		transport.CloseIdleConnections()
+	}
+
 	return nil
 }
 
@@ -183,7 +226,35 @@ func (clt *HTTPClient) Do(req *http.Request) (*http.Response, error) {
 // arbitrary — DNS rebinding protection, a fixed upstream, a service mesh.
 type DialFunc func(host string) (address string, err error)
 
-// newDialClient builds the transport used when a DialFunc is supplied.
+// newTransport builds a per-client transport. It clones the default
+// transport so the standard knobs (HTTP/2, proxy environment, compression)
+// keep working, then replaces the ones this client owns.
+func (clt *HTTPClient) newTransport(disableKeepAlives bool) (*http.Transport, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		base = &http.Transport{}
+	}
+
+	transport := base.Clone()
+	transport.DisableKeepAlives = disableKeepAlives || clt.config.DisableKeepAlives
+	transport.MaxIdleConns = clt.config.MaxIdleConns
+	transport.MaxIdleConnsPerHost = clt.config.MaxIdleConnsPerHost
+	transport.IdleConnTimeout = clt.config.IdleConnTimeout
+	transport.DialContext = (&net.Dialer{Timeout: clt.config.DialTimeout}).DialContext
+
+	if clt.config.TLSEnabled() {
+		tlsCfg, err := clientTLSConfig(clt.config)
+		if err != nil {
+			return nil, err
+		}
+
+		transport.TLSClientConfig = tlsCfg
+	}
+
+	return transport, nil
+}
+
+// newDialTransport builds the transport used when a DialFunc is supplied.
 //
 // The dial override is applied in DialContext and never rewrites the
 // request URL: rewriting URL.Host also rewrote the TLS name, so an HTTPS
@@ -195,12 +266,7 @@ type DialFunc func(host string) (address string, err error)
 // be reused by the next request to the same host with a different
 // DialFunc — silently delivering it to the previous backend. The override
 // path routes per request, so it dials per request.
-func newDialClient() *http.Client {
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		base = &http.Transport{}
-	}
-
+func (clt *HTTPClient) newDialTransport(base *http.Transport) *http.Transport {
 	transport := base.Clone()
 	transport.DisableKeepAlives = true
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -213,26 +279,53 @@ func newDialClient() *http.Client {
 			addr = target
 		}
 
-		var dialer net.Dialer
-
-		return dialer.DialContext(ctx, network, addr)
+		return (&net.Dialer{Timeout: clt.config.DialTimeout}).DialContext(ctx, network, addr)
 	}
 
-	return &http.Client{Transport: transport}
+	return transport
+}
+
+// clientTLSConfig mirrors the gRPC client's TLS policy: TLS 1.2+, optional
+// custom CA, optional client certificate, optional SNI override.
+func clientTLSConfig(cfg *Config) (*tls.Config, error) {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: cfg.TLSServerName,
+	}
+
+	if cfg.TLSCAPEM != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(cfg.TLSCAPEM)) {
+			return nil, ErrInvalidTLSCA
+		}
+
+		tlsCfg.RootCAs = pool
+	}
+
+	if cfg.TLSCertPEM != "" {
+		cert, err := tls.X509KeyPair([]byte(cfg.TLSCertPEM), []byte(cfg.TLSKeyPEM))
+		if err != nil {
+			return nil, fmt.Errorf("http client: load key pair: %w", err)
+		}
+
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	return tlsCfg, nil
 }
 
 // roundTripper returns the client to use. The DialFunc, when present, rides
 // on the request context; there is no per-dial cache to go stale.
 func (clt *HTTPClient) roundTripper(dial DialFunc) *http.Client {
 	if dial == nil {
-		return http.DefaultClient
+		return clt.client
 	}
 
 	return clt.dialClient
 }
 
 // DoWithTransport is Do with an optional dial override. A nil dialFunc uses
-// the same http.DefaultClient Do uses.
+// the client's own pooled transport.
 //
 // The dial override changes nothing about the metric labels: req.URL.Host is
 // still what the caller supplied and is still normalized on its way into the
@@ -261,7 +354,6 @@ func (clt *HTTPClient) DoWithTransport(req *http.Request, dial DialFunc) (*http.
 	// caller's explicit input, and a framework cannot decide for the
 	// application which destinations are reachable. An application that
 	// proxies untrusted URLs must validate the target itself.
-	//nolint:gosec // G704: the request URL is the caller's explicit input by design
 	resp, err := clt.roundTripper(dial).Do(req)
 	if err != nil && span != nil {
 		span.RecordError(err)

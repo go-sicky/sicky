@@ -62,6 +62,10 @@ const (
 	DefaultAddr = ""
 	// DefaultBalancer is a grpc constant.
 	DefaultBalancer = "round_robin"
+	// DefaultDialTimeout bounds one connection attempt. gRPC dials lazily,
+	// so a hung endpoint otherwise waits for the operating system's TCP
+	// timeout before the first RPC can fail.
+	DefaultDialTimeout = 10 * time.Second
 )
 
 var balancers = map[string]bool{
@@ -71,20 +75,18 @@ var balancers = map[string]bool{
 	"weighted_round_robin": true,
 }
 
+// grpcServiceConfig is the JSON service config passed to
+// grpc.WithDefaultServiceConfig. Only fields the gRPC parser understands
+// belong here: a top-level "timeout" or "retryPolicy" is silently ignored
+// because gRPC reads those from methodConfig, not from the root object.
 type grpcServiceConfig struct {
 	LoadBalancingConfig []map[string]map[string]any `json:"loadBalancingConfig,omitempty"`
-	RetryPolicy         *struct {
-		MaxAttempts    int    `json:"maxAttempts"`
-		InitialBackoff string `json:"initialBackoff"`
-		MaxBackoff     string `json:"maxBackoff"`
-	} `json:"retryPolicy,omitempty"`
-	HealthCheckConfig *struct {
+	HealthCheckConfig   *struct {
 		ServiceName        string `json:"serviceName"`
 		FailureThreshold   int    `json:"failureThreshold"`
 		UnhealthyThreshold int    `json:"unhealthyThreshold"`
 		Interval           int    `json:"interval"`
 	} `json:"healthCheckConfig,omitempty"`
-	Timeout string `json:"timeout,omitempty"`
 }
 
 // Config is a grpc component.
@@ -100,7 +102,18 @@ type Config struct {
 	TLSCAPEM string `json:"tls_ca_pem" mapstructure:"tls_ca_pem" yaml:"tls_ca_pem"`
 	// TLSServerName overrides the SNI/verification name, for endpoints
 	// dialed by IP or through a proxy.
-	TLSServerName     string        `json:"tls_server_name"      mapstructure:"tls_server_name"      yaml:"tls_server_name"`
+	TLSServerName string `json:"tls_server_name" mapstructure:"tls_server_name" yaml:"tls_server_name"`
+	// DialTimeout bounds one TCP connection attempt (and the minimum
+	// connect backoff). Zero selects DefaultDialTimeout.
+	DialTimeout time.Duration `json:"dial_timeout" mapstructure:"dial_timeout" yaml:"dial_timeout"`
+	// CallTimeout is the default deadline for a unary RPC whose caller
+	// supplied no deadline. Zero disables the default (long calls keep
+	// waiting for their own context). Streaming RPCs are not covered:
+	// a default timeout would kill legitimately long-lived streams.
+	CallTimeout time.Duration `json:"call_timeout" mapstructure:"call_timeout" yaml:"call_timeout"`
+	// ConnectionTimeout is deprecated and ignored. It was written into the
+	// root of the gRPC service config, where gRPC does not read a timeout;
+	// use dial_timeout or call_timeout instead.
 	ConnectionTimeout time.Duration `json:"connection_timeout"   mapstructure:"connection_timeout"   yaml:"connection_timeout"`
 	MaxHeaderListSize uint32        `json:"max_header_list_size" mapstructure:"max_header_list_size" yaml:"max_header_list_size"`
 	MaxMsgSize        int           `json:"max_msg_size"         mapstructure:"max_msg_size"         yaml:"max_msg_size"`
@@ -133,6 +146,22 @@ func (c *Config) Ensure() *Config {
 	// 10 nanoseconds and fails every request: read sub-millisecond
 	// values as a count of seconds.
 	c.ConnectionTimeout = utils.NormalizeDuration(c.ConnectionTimeout)
+	c.DialTimeout = utils.NormalizeDuration(c.DialTimeout)
+	c.CallTimeout = utils.NormalizeDuration(c.CallTimeout)
+
+	// Negative values are a configuration mistake, not a way to disable
+	// the bound: fall back to the default rather than dialing forever.
+	if c.DialTimeout < 0 {
+		c.DialTimeout = 0
+	}
+
+	if c.DialTimeout == 0 {
+		c.DialTimeout = DefaultDialTimeout
+	}
+
+	if c.CallTimeout < 0 {
+		c.CallTimeout = 0
+	}
 
 	if c.Network == "" {
 		c.Network = DefaultNetwork

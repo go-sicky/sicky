@@ -4,31 +4,57 @@ package service
 import (
 	"crypto/subtle"
 	"errors"
+	"strings"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"{{.Module}}/app"
+)
+
+// ErrAuthNotConfigured and ErrInvalidCredentials let the handler distinguish
+// a deployment mistake from a caller mistake without exposing which one to
+// the client.
+var (
+	ErrAuthNotConfigured  = errors.New("authentication is not configured")
+	ErrInvalidCredentials = errors.New("invalid credentials")
 )
 
 // Auth authenticates management users against the configured administrator
 // credentials.
 type Auth struct{}
 
-// Authenticate checks username and password. Both configured credentials
-// must be non-empty: an unconfigured deployment fails closed rather than
-// shipping a default login.
+// Authenticate checks username and password. An unconfigured deployment
+// fails closed rather than shipping a default login.
+//
+// AdminPasswordHash (bcrypt) is preferred. AdminPassword is a development
+// fallback and is compared with constant time; a deployment that sets only
+// the hash never has the plaintext in memory.
 func (s *Auth) Authenticate(username, password string) error {
-	if app.Config == nil || app.Config.AdminUsername == "" || app.Config.AdminPassword == "" {
-		return errors.New("authentication is not configured")
+	if app.Config == nil || app.Config.AdminUsername == "" {
+		return ErrAuthNotConfigured
 	}
 
-	// Compare both halves in constant time so the response does not reveal
-	// which one was wrong.
 	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(app.Config.AdminUsername)) == 1
+
+	if hash := strings.TrimSpace(app.Config.AdminPasswordHash); hash != "" {
+		passErr := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+		if userOK && passErr == nil {
+			return nil
+		}
+
+		return ErrInvalidCredentials
+	}
+
+	if app.Config.AdminPassword == "" {
+		return ErrAuthNotConfigured
+	}
+
 	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(app.Config.AdminPassword)) == 1
 	if userOK && passOK {
 		return nil
 	}
 
-	return errors.New("invalid credentials")
+	return ErrInvalidCredentials
 }
 
 /*

@@ -1,62 +1,169 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/go-sicky/sicky/utils"
+	authjwt "github.com/go-sicky/sicky/auth/jwt"
 )
 
-// sessions holds the access tokens issued by the login handler. It is an
-// in-memory example: a restart forgets every session, and a multi-instance
-// deployment needs a shared store instead.
-var sessions sync.Map
+// ErrSessionUnavailable reports that no signing secret is configured. The
+// generated config populates one in Ensure, so this is a programming error
+// rather than a normal login failure.
+var ErrSessionUnavailable = errors.New("session signing secret is not configured")
 
-// AccessToken is one issued session.
-type AccessToken struct {
-	Username   string        `json:"username"    yaml:"username"    xml:"username"`
-	AppendTime time.Time     `json:"append_time" yaml:"append_time" xml:"append_time"`
-	TTL        time.Duration `json:"ttl"         yaml:"ttl"         xml:"ttl"`
-	Token      string        `json:"token"       yaml:"token"       xml:"token"`
+const sessionIssuer = "sicky.app"
+
+// revokedSessions keeps logout effective until the token's own expiry. It is
+// process-local: a multi-instance deployment needs a shared store (Redis) or
+// short token lifetimes.
+var revokedSessions sync.Map
+
+// IssueSession signs a JWT for username.
+func IssueSession(username string) (string, error) {
+	return issueSessionAt(username, time.Now())
 }
 
-// AppendSession stores a session for username and returns its token. An
-// empty token asks for a new one, prefixed with "sess_".
-func AppendSession(username, token string) string {
-	if token == "" {
-		token = "sess_" + utils.RandomString(32)
+func issueSessionAt(username string, now time.Time) (string, error) {
+	signer, err := sessionSigner()
+	if err != nil {
+		return "", err
 	}
 
-	sessions.Store(token, AccessToken{
-		Username:   username,
-		AppendTime: time.Now(),
-		TTL:        0,
-		Token:      token,
-	})
-
-	return token
+	return signer.SignAt(now, username, nil, nil, nil)
 }
 
-// DeleteSession removes token and reports whether a token was supplied.
-func DeleteSession(token string) bool {
-	if token == "" {
+// CheckSession reports whether token is a valid, unexpired and non-revoked
+// JWT issued by this application.
+func CheckSession(token string) bool {
+	verifier := sessionVerifier()
+	if verifier == nil {
 		return false
 	}
 
-	sessions.Delete(token)
+	principal, err := verifier.Verify(context.Background(), token)
+	if err != nil {
+		return false
+	}
+
+	jti, _ := principal.Claims["jti"].(string)
+	if jti == "" {
+		return true
+	}
+
+	_, revoked := revokedSessions.Load(jti)
+
+	return !revoked
+}
+
+// DeleteSession revokes token until its own expiry. It reports whether the
+// token was structurally valid.
+func DeleteSession(token string) bool {
+	verifier := sessionVerifier()
+	if verifier == nil {
+		return false
+	}
+
+	principal, err := verifier.Verify(context.Background(), token)
+	if err != nil {
+		return false
+	}
+
+	jti, _ := principal.Claims["jti"].(string)
+	if jti == "" {
+		return false
+	}
+
+	expires, ok := claimTime(principal.Claims["exp"])
+	if !ok || !expires.After(time.Now()) {
+		return true
+	}
+
+	revokedSessions.Store(jti, expires)
+	pruneRevokedSessions()
 
 	return true
 }
 
-// CheckSession reports whether token names a live session.
-func CheckSession(token string) bool {
-	if token == "" {
-		return false
+func sessionSigner() (*authjwt.Signer, error) {
+	secret := sessionSecret()
+	if len(secret) == 0 {
+		return nil, ErrSessionUnavailable
 	}
 
-	_, ok := sessions.Load(token)
+	return authjwt.NewSigner(&authjwt.Config{
+		Algorithm: "HS256",
+		Secret:    string(secret),
+		Issuer:    sessionIssuer,
+		TTL:       sessionTTL(),
+	})
+}
 
-	return ok
+func sessionVerifier() *authjwt.Verifier {
+	verifier, err := authjwt.NewVerifier(&authjwt.Config{
+		Algorithm: "HS256",
+		Secret:    string(sessionSecret()),
+		Issuer:    sessionIssuer,
+	})
+	if err != nil {
+		return nil
+	}
+
+	return verifier
+}
+
+func sessionSecret() []byte {
+	if Config == nil {
+		return nil
+	}
+
+	return []byte(strings.TrimSpace(Config.SessionSecret))
+}
+
+func sessionTTL() time.Duration {
+	if Config != nil && Config.SessionTTL > 0 {
+		return Config.SessionTTL
+	}
+
+	return DefaultSessionTTL
+}
+
+func claimTime(value any) (time.Time, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return time.Unix(int64(typed), 0), true
+	case int64:
+		return time.Unix(typed, 0), true
+	case int:
+		return time.Unix(int64(typed), 0), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+// pruneRevokedSessions bounds the logout table. Expired entries are removed
+// first; if the table is still large, it is cleared rather than growing with
+// attacker-supplied tokens.
+func pruneRevokedSessions() {
+	now := time.Now()
+	count := 0
+
+	revokedSessions.Range(func(key, value any) bool {
+		if expires, ok := value.(time.Time); ok && !expires.After(now) {
+			revokedSessions.Delete(key)
+		}
+
+		count++
+
+		return true
+	})
+
+	if count > 4096 {
+		revokedSessions.Clear()
+	}
 }
 
 /*

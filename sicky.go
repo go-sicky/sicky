@@ -39,12 +39,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	_ "github.com/spf13/viper/remote"
@@ -113,6 +115,12 @@ var (
 	// Flag registration on the global pflag set is not idempotent.
 	// ErrAlreadyInitialized is a shared sicky value.
 	ErrAlreadyInitialized = errors.New("sicky already initialized")
+
+	// ErrHelpShown signals that -h/--help was requested. Init returns it
+	// instead of letting pflag terminate the process, so the caller owns
+	// the exit status (0 for help). The library itself never calls
+	// os.Exit.
+	ErrHelpShown = errors.New("help shown")
 
 	// ErrMustInfraNotInitialized signals a required infrastructure
 	// dependency never became ready. Join with the infra name
@@ -203,9 +211,14 @@ func Init(opts *Options, switches ...*FlagSwitch) error {
 		return ErrAlreadyInitialized
 	}
 
-	pflag.StringVarP(&configLoc, "config", "C", configLoc, "Config definition, local filename or remote K/V store with format : REMOTE://ADDR/PATH (For example: consul://localhost:8500/app/config).")
-	pflag.StringVar(&configType, "config-type", configType, "Configuration data format.")
-	pflag.BoolVarP(&verSw, "version", "V", false, "Show version.")
+	// Parse against a private FlagSet: pflag.CommandLine defaults to
+	// ExitOnError, so an unknown flag used to terminate the process from a
+	// library call that advertises an error return.
+	fs := pflag.NewFlagSet(os.Args[0], pflag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.StringVarP(&configLoc, "config", "C", configLoc, "Config definition, local filename or remote K/V store with format : REMOTE://ADDR/PATH (For example: consul://localhost:8500/app/config).")
+	fs.StringVar(&configType, "config-type", configType, "Configuration data format.")
+	fs.BoolVarP(&verSw, "version", "V", false, "Show version.")
 	if len(switches) > 0 {
 		for _, sw := range switches {
 			if sw == nil || sw.Flag == "" {
@@ -218,11 +231,18 @@ func Init(opts *Options, switches ...*FlagSwitch) error {
 
 			// sw.On = false
 			switchesVars[sw.Flag] = sw
-			pflag.BoolVar(&sw.On, sw.Flag, sw.On, sw.Usage)
+			fs.BoolVar(&sw.On, sw.Flag, sw.On, sw.Usage)
 		}
 	}
 
-	pflag.Parse()
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			return ErrHelpShown
+		}
+
+		return fmt.Errorf("parse flags: %w", err)
+	}
+
 	options = opts.Ensure()
 	if options.Silence {
 		logger.Logger.Level(logger.SilenceLevel)
@@ -242,6 +262,7 @@ func Init(opts *Options, switches ...*FlagSwitch) error {
 		u, err := url.Parse(configLoc)
 		if err == nil && u != nil && u.Scheme != "" && u.Path != "" {
 			// Remote config source
+			configRemote = true
 			remote := strings.ToLower(u.Scheme)
 			err = configIns.AddRemoteProvider(remote, u.Host, u.Path)
 			if err != nil {
@@ -251,6 +272,7 @@ func Init(opts *Options, switches ...*FlagSwitch) error {
 			err = configIns.ReadRemoteConfig()
 		} else {
 			// Local file
+			configRemote = false
 			configIns.SetConfigName(configLoc)
 			configIns.AddConfigPath("/etc")
 			configIns.AddConfigPath("/etc/" + options.AppName)
@@ -265,6 +287,23 @@ func Init(opts *Options, switches ...*FlagSwitch) error {
 
 		if err != nil {
 			return fmt.Errorf("read config: %w", err)
+		}
+
+		configLoaded = true
+
+		// The watcher is process-lifetime by design: viper owns its
+		// goroutine and exposes no stop. It is opt-in for that reason,
+		// and SIGHUP reload works without it.
+		if options.WatchConfig && !configRemote {
+			configIns.OnConfigChange(func(_ fsnotify.Event) {
+				if _, rerr := Reload(); rerr != nil {
+					logger.Logger.Error(
+						"config watch reload failed",
+						"error", rerr.Error(),
+					)
+				}
+			})
+			configIns.WatchConfig()
 		}
 
 		// Never log embedded credentials (e.g. consul://user:pass@host/path).
@@ -329,6 +368,17 @@ var ErrConfigNilTarget = errors.New("config unmarshal target is nil")
 func ConfigUnmarshal(raw any) error {
 	if raw == nil {
 		return ErrConfigNilTarget
+	}
+
+	// Remember the caller's type so Reload can parse into a fresh value of
+	// it. The framework Config may be nested under an application envelope,
+	// and only this type says where.
+	if typ := reflect.TypeOf(raw); typ.Kind() == reflect.Pointer && typ.Elem().Kind() == reflect.Struct {
+		reloadTargetMu.Lock()
+		reloadTargetFactory = func() any {
+			return reflect.New(typ.Elem()).Interface()
+		}
+		reloadTargetMu.Unlock()
 	}
 
 	// Bind the security-critical keys at every path where this target holds
@@ -459,9 +509,9 @@ func serviceToRegistryInstance(svc service.Service) *registry.Instance {
 		Metadata:    utils.NewMetadata(),
 	}
 
-	if managerApp != nil {
-		ins.ManagerAddress = managerApp.Addr()
-		ins.ManagerPort = managerApp.Port()
+	if mgr := currentManager(); mgr != nil {
+		ins.ManagerAddress = mgr.Addr()
+		ins.ManagerPort = mgr.Port()
 	}
 
 	// Servers (skip servers whose advertise address is unresolvable).
@@ -561,6 +611,7 @@ func Run(cfg *Config) error {
 	options.Context = ctx
 
 	cfg = cfg.Ensure()
+	setActiveConfig(cfg)
 
 	if !options.Silence {
 		// Log level
@@ -1046,9 +1097,10 @@ func Run(cfg *Config) error {
 	}
 
 	if cfg.Manager.Enabled() && !options.DisableManager {
-		managerApp = NewManager(cfg.Manager, options.AppName, options.Version)
-		managerApp.cfgVar = cfg
-		err = managerApp.Start()
+		mgr := NewManager(cfg.Manager, options.AppName, options.Version)
+		mgr.cfgVar = cfg
+		setManagerApp(mgr)
+		err = mgr.Start()
 		if err != nil {
 			logger.ErrorContext(
 				options.Context,
@@ -1195,6 +1247,18 @@ shutdown:
 				case <-reloadDone:
 					return
 				case <-hupCh:
+					// Framework settings first: a user callback that reads
+					// the new values must not observe the old ones.
+					if configLoaded {
+						if _, rerr := Reload(); rerr != nil && !errors.Is(rerr, ErrConfigReloadDisabled) {
+							logger.Logger.ErrorContext(
+								options.Context,
+								"config reload failed; the previous configuration is still in force",
+								"error", rerr.Error(),
+							)
+						}
+					}
+
 					wrapperMu.RLock()
 					reload := append([]SickyWrapper(nil), reloadWrappers...)
 					wrapperMu.RUnlock()
@@ -1420,8 +1484,8 @@ shutdown:
 	}
 
 	// Stop manager
-	if managerApp != nil {
-		if merr := managerApp.Stop(); merr != nil {
+	if mgr := currentManager(); mgr != nil {
+		if merr := mgr.Stop(); merr != nil {
 			logger.Logger.ErrorContext(options.Context, "manager stop failed", "error", merr.Error())
 			runErr = errors.Join(runErr, fmt.Errorf("manager stop: %w", merr))
 		}
@@ -1431,7 +1495,7 @@ shutdown:
 	// would otherwise publish this run's dead address into every
 	// service's registry instance, which is exactly what the comment
 	// above serviceToRegistryInstance says must never reach discovery.
-	managerApp = nil
+	setManagerApp(nil)
 
 	// Stop infra (errors are collected, never abort the sequence).
 	// Each Shutdown* closes the shared singleton and every named instance
@@ -1621,8 +1685,8 @@ func BeforeStop(wrappers ...SickyWrapper) []SickyWrapper {
 
 // OnReload registers callbacks invoked on SIGHUP. Reload handlers run in a
 // dedicated goroutine while the process keeps serving; failures are logged
-// and never abort the process. Config watching itself (e.g. viper.WatchConfig)
-// is the caller's responsibility.
+// and never abort the process. The framework's own Reload runs first, so a
+// callback observes the newly applied settings.
 func OnReload(wrappers ...SickyWrapper) []SickyWrapper {
 	wrapperMu.Lock()
 	defer wrapperMu.Unlock()

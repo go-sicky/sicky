@@ -53,6 +53,11 @@ type Options struct {
 	EnvPrefix      string
 	DisableConfig  bool
 	DisableManager bool
+	// WatchConfig enables a file watcher on a local configuration file.
+	// A change calls Reload. Remote sources reload on SIGHUP only, and the
+	// watcher is off by default because viper owns its goroutine for the
+	// lifetime of the process.
+	WatchConfig bool
 
 	Silence bool
 	// MustInfra lists required infrastructure. An entry is a component name

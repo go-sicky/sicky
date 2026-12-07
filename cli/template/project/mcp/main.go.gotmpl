@@ -4,7 +4,8 @@ import (
 	"errors"
 	"log"
 	"context"
-
+{{if not (or .WithFiber .WithHTTP)}}	"time"
+{{end}}
 	"{{.Module}}/handler"
 	"github.com/go-sicky/sicky"
 {{if or .WithFiber .WithHTTP}}	"github.com/go-sicky/sicky/server"
@@ -35,7 +36,7 @@ func main() {
 			Context:   ctx,
 		},
 	); err != nil {
-		if errors.Is(err, sicky.ErrVersionShown) {
+		if errors.Is(err, sicky.ErrVersionShown) || errors.Is(err, sicky.ErrHelpShown) {
 			return
 		}
 
@@ -79,12 +80,26 @@ func main() {
 {{end}}	)
 	svc.Handle(handler.New{{.ExportedName}}())
 
+	// MCP over stdio runs beside the HTTP servers. Stdout is the JSON-RPC
+	// channel, so the framework logger must keep writing to stderr; a failure
+	// here is reported and does not take the HTTP servers down.
+	go func() {
+		if err := svc.ServeStdio(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("sicky: mcp stdio: %v", err)
+		}
+	}()
+
 	// Run blocks until a signal. A non-nil error is a failed startup or an
 	// incomplete teardown, so it must reach the exit status, not just the log.
 	if err := sicky.Run(config.Sicky); err != nil {
 		log.Fatalf("sicky: run: %v", err)
 	}
-{{else}}	// Pure stdio transport: no config file, no logs on stdout.
+{{else}}	// Pure stdio transport: no config file, no logs on stdout. sicky.Run
+	// handles signals in a goroutine and cancels the serve context when it
+	// returns, so a shutdown request also stops the stdin read loop.
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
 	if err := sicky.Init(
 		&sicky.Options{
 			AppName:       AppName,
@@ -92,12 +107,12 @@ func main() {
 			Branch:        Branch,
 			Commit:        Commit,
 			BuildTime:     BuildTime,
-			Context:       ctx,
+			Context:       serveCtx,
 			DisableConfig: true,
 			Silence:       true,
 		},
 	); err != nil {
-		if errors.Is(err, sicky.ErrVersionShown) {
+		if errors.Is(err, sicky.ErrVersionShown) || errors.Is(err, sicky.ErrHelpShown) {
 			return
 		}
 
@@ -108,17 +123,50 @@ func main() {
 		&service.Options{
 			Name:    AppName,
 			Version: Version,
-			Context: ctx,
+			Context: serveCtx,
 		},
 		config.Service,
 	)
 
 	svc.Handle(handler.New{{.ExportedName}}())
 
-	// Run blocks until a signal. A non-nil error is a failed startup or an
-	// incomplete teardown, so it must reach the exit status, not just the log.
-	if err := sicky.Run(config.Sicky); err != nil {
-		log.Fatalf("sicky: run: %v", err)
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- svc.ServeStdio(serveCtx)
+	}()
+
+	runErr := make(chan error, 1)
+	go func() {
+		err := sicky.Run(config.Sicky)
+		// A signal-driven shutdown must stop the blocking stdin read;
+		// ServeStdio returns once its context is canceled.
+		cancelServe()
+		runErr <- err
+	}()
+
+	select {
+	case err := <-runErr:
+		// Signal or startup failure: give the stdin read a moment to observe
+		// the canceled context. The SDK cannot always unblock a read on
+		// os.Stdin, so teardown must not hang the process waiting for it.
+		select {
+		case <-serveErr:
+		case <-time.After(2 * time.Second):
+		}
+
+		if err != nil {
+			log.Fatalf("sicky: run: %v", err)
+		}
+	case err := <-serveErr:
+		cancelServe()
+
+		if runError := <-runErr; runError != nil {
+			log.Fatalf("sicky: run: %v", runError)
+		}
+
+		if err != nil && !errors.Is(err, context.Canceled) {
+			log.Fatalf("sicky: mcp stdio: %v", err)
+		}
 	}
 {{end}}}
 

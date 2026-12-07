@@ -65,6 +65,11 @@ type UploadConfig struct {
 	CreateDir         *bool  `json:"create_dir"          mapstructure:"create_dir"          yaml:"create_dir"`
 	ServePrefix       string `json:"serve_prefix"        mapstructure:"serve_prefix"        yaml:"serve_prefix"`
 	ServeCacheControl string `json:"serve_cache_control" mapstructure:"serve_cache_control" yaml:"serve_cache_control"`
+	// AllowUnsafeServe opts out of the requirement that a public
+	// serve_prefix declares an extension or MIME allow list. It exists for
+	// a deliberate "upload anything, serve it publicly" deployment; the
+	// default fails Start instead of silently exposing HTML/SVG uploads.
+	AllowUnsafeServe bool `json:"allow_unsafe_serve" mapstructure:"allow_unsafe_serve" yaml:"allow_unsafe_serve"`
 }
 
 // File is one stored upload.
@@ -86,6 +91,11 @@ type UploadResult struct {
 // body limit. The request would be cut off by the global middleware before
 // the upload handler ever saw it, so the configuration must agree.
 var ErrUploadExceedsBodyLimit = errors.New("fileserve: upload limit exceeds body_limit")
+
+// ErrUploadUnsafeServe reports a public serve_prefix without any type
+// restriction. An empty allow list accepts HTML and SVG, which a browser
+// executes on the application's origin when served through serve_prefix.
+var ErrUploadUnsafeServe = errors.New("fileserve: serve_prefix requires an extension or MIME allow list (or allow_unsafe_serve)")
 
 // Ensure fills defaults and normalizes the prefix, limits and lists. The
 // body limit is the effective global request cap; zero means the caller has
@@ -214,6 +224,10 @@ func (c *UploadConfig) Validate(bodyLimit int) error {
 
 		if c.ServePrefix == c.Prefix {
 			return fmt.Errorf("%w: serve_prefix must differ from prefix", ErrConfigInvalid)
+		}
+
+		if !c.AllowUnsafeServe && len(c.AllowedExtensions) == 0 && len(c.AllowedMIMEPrefixes) == 0 {
+			return ErrUploadUnsafeServe
 		}
 	}
 

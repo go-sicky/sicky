@@ -86,7 +86,7 @@ func modelDeclarations(nc *newContext) (request, response string, err error) {
 	var requests, responses strings.Builder
 
 	for _, m := range nc.Models {
-		data := modelTemplateData{modelSpec: m, Module: nc.Module, WithAuth: nc.WithAuth}
+		data := modelTemplateData{modelSpec: m, Module: nc.Module, WithAuth: nc.WithAuth, dialectTemplateData: dialectTemplate("postgres", m.Table)}
 
 		req, err := renderProjectTemplate("template/entity/request.decls.go.gotmpl", data)
 		if err != nil {
@@ -107,12 +107,16 @@ func modelDeclarations(nc *newContext) (request, response string, err error) {
 
 // modelTemplateData is the render context of one entity template. The model
 // spec is embedded so {{.Name}} names the resource, not the project, while
-// Module and WithAuth come from the surrounding scaffold.
+// Module and WithAuth come from the surrounding scaffold. Dialect selects the
+// SQL the migration templates render; empty means postgres.
 type modelTemplateData struct {
 	modelSpec
 
 	Module   string
 	WithAuth bool
+	Dialect  string
+
+	dialectTemplateData
 }
 
 /*

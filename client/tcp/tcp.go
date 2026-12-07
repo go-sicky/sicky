@@ -32,6 +32,7 @@ package tcp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 
@@ -45,7 +46,7 @@ type TCPClient struct {
 	config    *Config
 	options   *client.Options
 	ctx       context.Context
-	conn      net.TCPConn
+	conn      *net.TCPConn
 	connected bool
 	addr      *net.TCPAddr
 
@@ -127,12 +128,27 @@ func (clt *TCPClient) Connect() error {
 		return nil
 	}
 
-	conn, err := net.DialTCP("tcp", nil, clt.addr)
+	ctx := clt.ctx
+	if clt.config.DialTimeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, clt.config.DialTimeout)
+		defer cancel()
+	}
+
+	conn, err := (&net.Dialer{Timeout: clt.config.DialTimeout}).DialContext(ctx, "tcp", clt.addr.String())
 	if err != nil {
 		return err
 	}
 
-	clt.conn = *conn
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		_ = conn.Close()
+
+		return errors.New("tcp client: dial returned a non-TCP connection")
+	}
+
+	clt.conn = tcpConn
 	clt.connected = true
 
 	return nil
@@ -147,9 +163,22 @@ func (clt *TCPClient) Disconnect() error {
 	}
 
 	err := clt.conn.Close()
+	clt.conn = nil
 	clt.connected = false
 
 	return err
+}
+
+// Conn returns the live connection, or nil when the client is not connected.
+// The caller owns framing and reconnection: the framework only dials and
+// closes, so encoding, length prefixes, heartbeats and redialling are the
+// caller's responsibility. Close through Disconnect; closing the returned
+// socket directly leaves the client reporting itself connected.
+func (clt *TCPClient) Conn() *net.TCPConn {
+	clt.mu.Lock()
+	defer clt.mu.Unlock()
+
+	return clt.conn
 }
 
 // Call implements client.Client and always fails: the signature carries no

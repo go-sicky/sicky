@@ -77,6 +77,9 @@ func Run() int {
 	case "config", "c":
 		return configRun(cmdArgs)
 
+	case "migrate":
+		return migrateRun(cmdArgs)
+
 	case "proto", "p":
 		return protoRun(cmdArgs)
 
@@ -119,9 +122,10 @@ Usage:
   sicky new <name>        Scaffold a new project (interactive)
   sicky generate          Generate code in an existing project
   sicky proto <build|new> Build .proto files or scaffold a new one
-  sicky config <sub>      Validate/init/show config
-  sicky doctor            Check toolchain, ports and config
-  sicky info              Print runtime info
+  sicky config <sub>      Validate/init/show config, hash a password
+  sicky migrate <sub>     Run database migrations
+  sicky doctor [--json]   Check toolchain, ports and config
+  sicky info [--json]     Print runtime info
   sicky version           Print version information
   sicky help              Show this help
 
@@ -146,6 +150,7 @@ Commands:
     --no-grpc            Skip gRPC server
     --fiber              Add Fiber server (default true, use --fiber=false to skip)
     --http               Add net/http (bunrouter) server (default false)
+    --dialect string     SQL dialect for --model migrations (default "postgres")
 
   generate, g  Generate code
     handler  <name> [--type fiber|http]  Generate a handler
@@ -163,19 +168,26 @@ Commands:
     proto    <name>           Scaffold a .proto file (also via 'sicky proto new')
     config               Generate config.json from project defaults
     docker               Generate Dockerfile + .dockerignore
-    k8s [name]           Generate k8s deployment + service
 
   proto, p    Protobuf helpers
     build [--dir proto] [--dry-run]   Run protoc over .proto files
     new <name>                        Scaffold proto/<name>.proto
 
   config, c   Config helpers
-    validate [--config C] [--config-type json]
+    validate [--config C] [--config-type json] [--json]
     init [-o dir] [--force]
     show [--config C] [--config-type json] [--show-secrets]
+    hash-password [--password P]   Print a bcrypt hash (reads stdin otherwise)
+
+  migrate     Database migrations (SQL; Go migrations via ./cmd/migrate)
+    up | down | status    Apply, roll back, or list migrations
+    create <name> [--go]  Write a SQL pair; a Go migration with --go
+    --json                Machine-readable migration state (status only)
 
   doctor       Check go/protoc/docker, go.mod, config, ports
+    --json     Machine-readable output (same exit code)
   info, i      Print version + runtime + module info
+    --json     Machine-readable output
 
   version, v   Print version information`)
 }

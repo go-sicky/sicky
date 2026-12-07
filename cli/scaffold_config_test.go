@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-sicky/sicky"
 	srvFiber "github.com/go-sicky/sicky/server/fiber"
@@ -51,9 +52,12 @@ type serverFields struct {
 // restated for the same reason as serverFields: the generated type lives in
 // package app of another module.
 type appFields struct {
-	AdminUsername string `mapstructure:"admin_username"`
-	AdminPassword string `mapstructure:"admin_password"`
-	GeneralToken  string `mapstructure:"general_token"`
+	AdminUsername     string        `mapstructure:"admin_username"`
+	AdminPassword     string        `mapstructure:"admin_password"`
+	AdminPasswordHash string        `mapstructure:"admin_password_hash"`
+	SessionSecret     string        `mapstructure:"session_secret"`
+	SessionTTL        time.Duration `mapstructure:"session_ttl"`
+	GeneralToken      string        `mapstructure:"general_token"`
 }
 
 // scaffoldConfigStruct reproduces the ConfigDef main.go is generated with, for
@@ -251,6 +255,60 @@ func TestScaffoldConfigEnablesTheManager(t *testing.T) {
 
 			if token, has := manager["auth_token"]; has && token != "" {
 				t.Errorf("auth_token = %v; the scaffold must not ship a credential", token)
+			}
+		})
+	}
+}
+
+// Every generated project binds its business servers to loopback. The
+// framework's own defaults stay as they are — changing them would alter the
+// behavior of deployments that already exist — but a newly scaffolded service
+// ships with the address most projects keep, and binding every interface by
+// default is a decision that should be made explicitly rather than inherited
+// from a template. The manager block is folded in above; this covers the
+// servers whose addresses the generated service actually starts.
+func TestScaffoldConfigServerAddressesAreLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		projectType                   string
+		args                          []string
+		withGRPC, withFiber, withHTTP bool
+	}{
+		{projectType: "standard", args: []string{"--http", "--fiber=false", "--no-grpc"}, withHTTP: true},
+		{projectType: "standard", args: []string{"--http"}, withFiber: true, withHTTP: true},
+		{projectType: "standard", args: nil, withFiber: true, withGRPC: true},
+		{projectType: "mcp", args: []string{"--http", "--fiber=false", "--no-grpc"}, withHTTP: true},
+		{projectType: "mcp", args: []string{"--fiber", "--no-grpc", "--http=false"}, withFiber: true},
+	} {
+		t.Run(tc.projectType+strings.Join(tc.args, " "), func(t *testing.T) {
+			servers, ok := scaffoldConfigJSON(t, tc.projectType, tc.args...)["server"].(map[string]any)
+			if !ok {
+				t.Fatal(`config.json has no "server" block: every server then keeps ` +
+					"the framework's wildcard default and listens on every interface")
+			}
+
+			for _, server := range []struct {
+				name    string
+				enabled bool
+			}{
+				{name: "grpc", enabled: tc.withGRPC},
+				{name: "fiber", enabled: tc.withFiber},
+				{name: "http", enabled: tc.withHTTP},
+			} {
+				if !server.enabled {
+					continue
+				}
+
+				block, present := servers[server.name].(map[string]any)
+				if !present {
+					t.Errorf("the %s server is enabled but config.json has no %q block", server.name, "server."+server.name)
+
+					continue
+				}
+
+				// An empty address is a wildcard bind as surely as ":3000" is.
+				if addr, _ := block["address"].(string); !isLoopbackAddr(addr) {
+					t.Errorf("server.%s.address = %q; the scaffold must bind loopback", server.name, addr)
+				}
 			}
 		})
 	}

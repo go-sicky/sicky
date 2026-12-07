@@ -1,7 +1,7 @@
 {
 {{if or .WithFiber .WithHTTP}}    "server": {
 {{if .WithFiber}}        "fiber": {
-            "address": ":3000",
+            "address": "127.0.0.1:3000",
             "body_limit": 4194304,
             "read_timeout": "10s",
             "write_timeout": "10s",
@@ -17,7 +17,7 @@
             }
         }{{if .WithHTTP}},{{end}}
 {{end}}{{if .WithHTTP}}        "http": {
-            "address": ":9980",
+            "address": "127.0.0.1:9980",
             "body_limit": 4194304,
             "read_timeout": "10s",
             "read_header_timeout": "10s",

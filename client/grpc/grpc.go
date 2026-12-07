@@ -37,6 +37,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -150,6 +151,29 @@ func New(opts *client.Options, cfg *Config) *GRPCClient {
 		gopts = append(gopts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
+	if cfg.ConnectionTimeout > 0 {
+		clt.options.Logger.WarnContext(
+			clt.ctx,
+			"grpc client connection_timeout is deprecated and ignored; use dial_timeout or call_timeout",
+			"client", clt.String(),
+			"id", clt.options.ID,
+			"name", clt.options.Name,
+			"connection_timeout", cfg.ConnectionTimeout.String(),
+		)
+	}
+
+	if cfg.DialTimeout > 0 {
+		dialer := &net.Dialer{Timeout: cfg.DialTimeout}
+		gopts = append(gopts,
+			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, cfg.Network, addr)
+			}),
+			grpc.WithConnectParams(grpc.ConnectParams{
+				MinConnectTimeout: cfg.DialTimeout,
+			}),
+		)
+	}
+
 	if cfg.MaxHeaderListSize > 0 {
 		gopts = append(gopts, grpc.WithMaxHeaderListSize(cfg.MaxHeaderListSize))
 	}
@@ -177,11 +201,15 @@ func New(opts *client.Options, cfg *Config) *GRPCClient {
 
 	// Tracing (outer) + logger (inner), single chain each. The tracing
 	// entry is only appended when a tracer exists; the logger always runs.
-	unaryChain := make([]grpc.UnaryClientInterceptor, 0, 2)
+	unaryChain := make([]grpc.UnaryClientInterceptor, 0, 3)
 	streamChain := make([]grpc.StreamClientInterceptor, 0, 2)
 	if tr != nil {
 		unaryChain = append(unaryChain, NewClientTracingInterceptor(tr))
 		streamChain = append(streamChain, NewClientStreamTracingInterceptor(tr))
+	}
+
+	if cfg.CallTimeout > 0 {
+		unaryChain = append(unaryChain, NewClientTimeoutInterceptor(cfg.CallTimeout))
 	}
 
 	unaryChain = append(unaryChain, NewClientLoggerInterceptor(clt.options.Logger))
@@ -200,11 +228,6 @@ func New(opts *client.Options, cfg *Config) *GRPCClient {
 	r.InitialState(resolver.State{})
 
 	sc := &grpcServiceConfig{}
-
-	// Timeout
-	if cfg.ConnectionTimeout > 0 {
-		sc.Timeout = cfg.ConnectionTimeout.String()
-	}
 
 	// Client connection
 	var (

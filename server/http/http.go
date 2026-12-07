@@ -34,6 +34,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -60,16 +61,19 @@ var ErrIncompleteTLSConfig = server.ErrIncompleteTLSConfig
 
 /* {{{ [Server]. */
 type HTTPServer struct {
-	config        *Config
-	ctx           context.Context
-	options       *server.Options
-	app           *http.Server
-	router        *bunrouter.Router
-	running       bool
-	stopping      bool
-	addr          net.Addr
-	advertiseAddr net.Addr
-	metadata      utils.Metadata
+	config          *Config
+	ctx             context.Context
+	options         *server.Options
+	app             *http.Server
+	router          *bunrouter.Router
+	tracer          trace.Tracer
+	handlers        []Handler
+	extraMiddleware []bunrouter.MiddlewareFunc
+	running         bool
+	stopping        bool
+	addr            net.Addr
+	advertiseAddr   net.Addr
+	metadata        utils.Metadata
 	// listener is the socket we created in Start. Stop closes it
 	// directly as a backstop: Shutdown before Serve tracks the socket
 	// would otherwise leave Serve blocked on Accept forever.
@@ -85,9 +89,37 @@ type HTTPServer struct {
 }
 
 // New HTTP server (net/http).
+//
+// An unresolvable address is a startup configuration error, so the default
+// logger terminates the process. Use NewWithError when the caller needs to
+// handle that error itself.
 func New(opts *server.Options, cfg *Config) *HTTPServer {
+	srv, err := NewWithError(opts, cfg)
+	if err != nil {
+		opts = opts.Ensure()
+		opts.Logger.Fatal(
+			"http server create failed",
+			"server", "http",
+			"id", opts.ID,
+			"name", opts.Name,
+			"error", err.Error(),
+		)
+
+		return nil
+	}
+
+	return srv
+}
+
+// NewWithError creates the HTTP server and reports an unresolvable address
+// instead of exiting the process.
+func NewWithError(opts *server.Options, cfg *Config) (*HTTPServer, error) {
 	opts = opts.Ensure()
 	cfg = cfg.Ensure()
+
+	if err := cfg.SecurityHeaders.Validate(); err != nil {
+		return nil, fmt.Errorf("security headers: %w", err)
+	}
 
 	var (
 		addr          net.Addr
@@ -98,28 +130,27 @@ func New(opts *server.Options, cfg *Config) *HTTPServer {
 	// TCP default
 	addr, err = net.ResolveTCPAddr(cfg.Network, cfg.Address)
 	if err != nil {
-		opts.Logger.Fatal(
-			"network address resolve failed",
-			"string", cfg.Address,
-			"error", err.Error(),
-		)
-
-		return nil
+		return nil, fmt.Errorf("%w: %q: %w", server.ErrInvalidAddress, cfg.Address, err)
 	}
 
 	if cfg.AdvertiseAddress != "" {
 		advertiseAddr, err = net.ResolveTCPAddr(cfg.Network, cfg.AdvertiseAddress)
 		if err != nil {
-			opts.Logger.Fatal(
-				"network address resolve failed",
-				"string", cfg.AdvertiseAddress,
-				"error", err.Error(),
-			)
-
-			return nil
+			return nil, fmt.Errorf("%w: advertise %q: %w", server.ErrInvalidAddress, cfg.AdvertiseAddress, err)
 		}
 	} else {
 		advertiseAddr = addr
+	}
+
+	if server.IsWildcardAddress(cfg.Address) {
+		opts.Logger.WarnContext(
+			opts.Context,
+			"server binds to all interfaces; set a specific address for production",
+			"server", "http",
+			"id", opts.ID,
+			"name", opts.Name,
+			"address", cfg.Address,
+		)
 	}
 
 	srv := &HTTPServer{
@@ -152,36 +183,8 @@ func New(opts *server.Options, cfg *Config) *HTTPServer {
 		cfg.CORS = (&CORSConfig{}).Ensure()
 	}
 
-	// Order matters and is deliberate:
-	//   1. Status        - wraps the ResponseWriter first so every layer
-	//                      below writes through the recorder and the
-	//                      access logger reads back a real status.
-	//   2. Recovery      - safety net for panics in the middlewares below
-	//                      the recorder (handler panics are caught deeper).
-	//   3..n middlewares - CORS, body limit, propagation, metadata, tracer.
-	//   n-1 AccessLogger - sees the status the responder wrote below.
-	//   n. Error         - innermost: turns handler errors and panics into
-	//                      an actual response (bunrouter discards them).
-	srv.router = bunrouter.New(
-		bunrouter.Use(NewStatusMiddleware()),
-		bunrouter.Use(NewRecoveryMiddleware(opts.Logger)),
-		bunrouter.Use(NewCORSMiddleware(cfg.CORS)),
-		bunrouter.Use(NewBodyLimitMiddleware(cfg.BodyLimit)),
-		bunrouter.Use(NewPropagationMiddleware()),
-		bunrouter.Use(NewMetadataMiddleware()),
-		bunrouter.Use(NewTracerMiddleware(
-			TracerConfig{
-				Tracer: tr,
-			},
-		)),
-		bunrouter.Use(NewAccessLoggerMiddleware(
-			AccessLoggerMiddlewareConfig{
-				AccessLoggerConfig: cfg.AccessLogger,
-				Logger:             opts.Logger,
-			},
-		)),
-		bunrouter.Use(NewErrorMiddleware(opts.Logger)),
-	)
+	srv.tracer = tr
+	srv.router = srv.newRouter()
 	srv.options.Logger.InfoContext(
 		srv.ctx,
 		"http server created",
@@ -193,7 +196,7 @@ func New(opts *server.Options, cfg *Config) *HTTPServer {
 
 	server.Set(srv)
 
-	return srv
+	return srv, nil
 }
 
 // Context returns the component context.
@@ -584,9 +587,69 @@ func (srv *HTTPServer) App() *http.Server {
 	return srv.app
 }
 
+// newRouter builds the fixed chain plus any caller middleware. Extra
+// middleware runs after body-limit and before propagation, so it sees a
+// bounded request and can short-circuit before tracing/logging.
+func (srv *HTTPServer) newRouter() *bunrouter.Router {
+	opts := make([]bunrouter.Option, 0, 10+len(srv.extraMiddleware))
+	opts = append(opts,
+		bunrouter.Use(NewStatusMiddleware()),
+		bunrouter.Use(NewRecoveryMiddleware(srv.options.Logger)),
+		bunrouter.Use(NewCORSMiddleware(srv.config.CORS)),
+		bunrouter.Use(NewSecurityHeadersMiddleware(srv.config.SecurityHeaders)),
+		bunrouter.Use(NewBodyLimitMiddleware(srv.config.BodyLimit)),
+	)
+
+	for _, middleware := range srv.extraMiddleware {
+		opts = append(opts, bunrouter.Use(middleware))
+	}
+
+	opts = append(opts,
+		bunrouter.Use(NewPropagationMiddleware()),
+		bunrouter.Use(NewMetadataMiddleware()),
+		bunrouter.Use(NewTracerMiddleware(TracerConfig{Tracer: srv.tracer})),
+		bunrouter.Use(NewAccessLoggerMiddleware(AccessLoggerMiddlewareConfig{
+			AccessLoggerConfig: srv.config.AccessLogger,
+			Logger:             srv.options.Logger,
+		})),
+		bunrouter.Use(NewErrorMiddleware(srv.options.Logger)),
+	)
+
+	return bunrouter.New(opts...)
+}
+
+// Use appends caller middleware. It must be called before Start; the router
+// is rebuilt and every already-registered handler is re-attached, so calling
+// Use before or after Handle is equivalent.
+func (srv *HTTPServer) Use(middleware ...bunrouter.MiddlewareFunc) error {
+	if len(middleware) == 0 {
+		return nil
+	}
+
+	srv.Lock()
+	defer srv.Unlock()
+
+	if srv.running || srv.stopping {
+		return server.ErrServerRunning
+	}
+
+	srv.extraMiddleware = append(srv.extraMiddleware, middleware...)
+	srv.router = srv.newRouter()
+
+	for _, hdl := range srv.handlers {
+		hdl.Register(srv.router)
+	}
+
+	return nil
+}
+
 // Handle registers handlers.
 func (srv *HTTPServer) Handle(hdls ...Handler) {
+	srv.Lock()
+	defer srv.Unlock()
+
 	for _, hdl := range hdls {
+		srv.handlers = append(srv.handlers, hdl)
 		hdl.Register(srv.router)
 		srv.options.Logger.DebugContext(
 			srv.ctx,

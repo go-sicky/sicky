@@ -33,6 +33,7 @@ package http
 import (
 	"time"
 
+	"github.com/go-sicky/sicky/server"
 	"github.com/go-sicky/sicky/server/fileserve"
 	"github.com/go-sicky/sicky/utils"
 )
@@ -113,17 +114,18 @@ type AccessLoggerConfig struct {
 
 // Config is a http component.
 type Config struct {
-	Network          string              `json:"network"            mapstructure:"network"                yaml:"network"`
-	Address          string              `json:"address"            mapstructure:"address"                yaml:"address"`
-	AdvertiseAddress string              `json:"advertise_address"  mapstructure:"advertise_address"      yaml:"advertise_address"`
-	TLSCertPEM       string              `json:"tls_cert_pem"       mapstructure:"tls_cert_pem"           yaml:"tls_cert_pem"`
-	TLSKeyPEM        string              `json:"tls_key_pem"        mapstructure:"tls_key_pem"            yaml:"tls_key_pem"`
-	TLSKeyPem        string              `json:"-"                  mapstructure:"tls_key_pem_deprecated" yaml:"-"`
-	BodyLimit        int                 `json:"body_limit"         mapstructure:"body_limit"             yaml:"body_limit"`
-	DisableKeepAlive bool                `json:"disable_keep_alive" mapstructure:"disable_keep_alive"     yaml:"disable_keep_alive"`
-	EnableStackTrace bool                `json:"enable_stack_trace" mapstructure:"enable_stack_trace"     yaml:"enable_stack_trace"`
-	AccessLogger     *AccessLoggerConfig `json:"access_logger"      mapstructure:"access_logger"          yaml:"access_logger"`
-	CORS             *CORSConfig         `json:"cors"               mapstructure:"cors"                   yaml:"cors"`
+	Network          string                        `json:"network"            mapstructure:"network"                yaml:"network"`
+	Address          string                        `json:"address"            mapstructure:"address"                yaml:"address"`
+	AdvertiseAddress string                        `json:"advertise_address"  mapstructure:"advertise_address"      yaml:"advertise_address"`
+	TLSCertPEM       string                        `json:"tls_cert_pem"       mapstructure:"tls_cert_pem"           yaml:"tls_cert_pem"`
+	TLSKeyPEM        string                        `json:"tls_key_pem"        mapstructure:"tls_key_pem"            yaml:"tls_key_pem"`
+	TLSKeyPem        string                        `json:"-"                  mapstructure:"tls_key_pem_deprecated" yaml:"-"`
+	BodyLimit        int                           `json:"body_limit"         mapstructure:"body_limit"             yaml:"body_limit"`
+	DisableKeepAlive bool                          `json:"disable_keep_alive" mapstructure:"disable_keep_alive"     yaml:"disable_keep_alive"`
+	EnableStackTrace bool                          `json:"enable_stack_trace" mapstructure:"enable_stack_trace"     yaml:"enable_stack_trace"`
+	AccessLogger     *AccessLoggerConfig           `json:"access_logger"      mapstructure:"access_logger"          yaml:"access_logger"`
+	CORS             *CORSConfig                   `json:"cors"               mapstructure:"cors"                   yaml:"cors"`
+	SecurityHeaders  *server.SecurityHeadersConfig `json:"security_headers"   mapstructure:"security_headers"       yaml:"security_headers"`
 	// Timeouts guard against Slowloris / slow-read / slow-write DoS.
 	// Zero values fall back to the defaults above; negatives are clamped.
 	ReadTimeout       time.Duration `json:"read_timeout"        mapstructure:"read_timeout"        yaml:"read_timeout"`
@@ -219,6 +221,10 @@ func (c *Config) Ensure() *Config {
 	}
 
 	c.CORS.Ensure()
+
+	if c.SecurityHeaders != nil {
+		c.SecurityHeaders = c.SecurityHeaders.Ensure()
+	}
 
 	if c.ReadTimeout < 0 {
 		c.ReadTimeout = 0

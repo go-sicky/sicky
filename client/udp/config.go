@@ -30,6 +30,12 @@
 
 package udp
 
+import (
+	"time"
+
+	"github.com/go-sicky/sicky/utils"
+)
+
 const (
 	// DefaultService is a udp constant.
 	DefaultService = "sicky"
@@ -38,6 +44,9 @@ const (
 // Config is a udp component.
 type Config struct {
 	Addr string `json:"addr" mapstructure:"addr" yaml:"addr"`
+	// DialTimeout bounds one connection attempt. Zero keeps the operating
+	// system's default, preserving the historical behavior.
+	DialTimeout time.Duration `json:"dial_timeout" mapstructure:"dial_timeout" yaml:"dial_timeout"`
 }
 
 // DefaultConfig returns the default configuration.
@@ -50,6 +59,8 @@ func (c *Config) Ensure() *Config {
 	if c == nil {
 		c = DefaultConfig()
 	}
+
+	c.DialTimeout = max(utils.NormalizeDuration(c.DialTimeout), 0)
 
 	return c
 }

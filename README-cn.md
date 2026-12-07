@@ -37,11 +37,15 @@ Go-Sicky 提供统一、可插拔的架构，把基础设施、通信协议、�
 | 协议 | 实现 | 网络 | 默认监听 | 说明 |
 |---|---|---|---|---|
 | HTTP（Fiber） | gofiber/v3 | `tcp` | `:9990` | |
-| net/http | 标准库 + `uptrace/bunrouter` | `tcp` | `:9980` | 与 UDP 同端口号、不同 network，可共存 |
+| net/http | 标准库 + `uptrace/bunrouter` | `tcp` | `:9980` | |
 | gRPC | google.golang.org/grpc | `tcp` | `:0`（随机） | 系统分配临时端口，实际端口以 `listener.Addr()` 为准并注册 |
 | TCP | 原生 socket | `tcp` | `:9981` | 支持 `MaxMessageBytes` 按连接累计接收上限（0=不限） |
-| UDP | 原生 socket | `udp` | `:9980` | 与 net/http 同端口号、不同 network，可共存；支持 `MaxPacketsPerSecond` 限流 |
+| UDP | 原生 socket | `udp` | `:9982` | 默认端口唯一；支持 `MaxPacketsPerSecond` 限流 |
 | WebSocket | Fiber + `gofiber/contrib/v3/websocket` | `tcp` | `:9991` | 默认路径 `/conn`（注：`gorilla/websocket` 只是间接依赖，直接依赖是 contrib 包） |
+
+> 这些是兼容性默认值。`server.New` 在绑定所有网卡时会输出 Warn；本地服务建议显式写 `127.0.0.1`，容器内需要外部访问时再显式写 `0.0.0.0:<port>`。详见 [`docs/security.md`](docs/security.md)。
+>
+> `sicky new` 生成的新项目默认把业务 server 绑定到 loopback（`127.0.0.1:3000`、`127.0.0.1:9980`、`127.0.0.1:44945`）；框架自身默认值不变。需要接受其他主机/容器流量时，显式设置 `server.<protocol>.address`（例如 `0.0.0.0:3000`）。
 
 ### 可插拔基础设施（10 个组件）
 
@@ -92,14 +96,14 @@ timing 类字段 0 填默认、负值 abort，NATS 的 `max_reconnects: -1` 例�
   在这两种写法上调用 `Level()` 是**静默无效**的。要改阈值就改你自己传进去的那个 logger，
   要确认真实生效的级别用 `Enabled()`
 - **Manager 端点** — 实际注册 **8 个**（`manager.go:262-269`）：
-  `/metrics`（公开，给 Prometheus 抓）、`/health` + `/ready`（同一套聚合：10 个 infra + 全部具名实例 + 注册的业务 checker；
+  `/metrics`（默认公开，给 Prometheus 抓；设 `manager.protect_metrics` 后要求 Bearer 或 loopback）、`/health` + `/ready`（同一套聚合：10 个 infra + 全部具名实例 + 注册的业务 checker；可选 `health_cache_ttl` 缓存聚合结果；`RegisterInfraProbe` 可追加自定义 infra probe；
   只有 `unhealthy` 拉低整体状态，`not_configured` 上报但视为健康；infra 部分并发跑在 2s ctx 下，
   业务 checker 部分是串行的；后端错误文本不回显给调用方，未配置 token 时 NATS/MQTT 失联显示 `disconnected`、
   其余显示 `unhealthy`，详情只打服务端日志）、`/live`（静态 200，只做存活）、`/version`、`/info`、
   `/config`（`expose_config=false` 时 403 优先；开了也会脱敏；需鉴权）、`/services`（注册池快照，需鉴权）。
   鉴权：设了 `manager.auth_token` 则 `/config`、`/services` 要求 `Authorization: Bearer <token>`（token 对不上回 401）；
   没设 token 时这两个端点只接受 loopback。无 token 又监听在外网地址（默认是 `127.0.0.1:8888`，监听外网需显式配置）时启动会打 Warn。
-  可选 `tls_cert_pem`/`tls_key_pem` 切 HTTPS（TLS 1.2+，只配一半则 `Start` 直接失败，绝不静默回落明文）；
+  可选 `tls_cert_pem`/`tls_key_pem` 切 HTTPS（TLS 1.2+，只配一半则 `Start` 直接失败，绝不静默回落明文）；可选 `enable_pprof` 暴露 Bearer-or-loopback 保护的 `/debug/pprof/`；可选 `enable_openapi` 在 `openapi_path` 提供代码优先的 OpenAPI 文档（不做 Swagger UI）；
   为空保持明文（默认）。`ReadHeaderTimeout=5s`、`MaxHeaderBytes=1M` 为硬编码不可配。
 
 ### 后台任务与并发
@@ -111,12 +115,16 @@ timing 类字段 0 填默认、负值 abort，NATS 的 `max_reconnects: -1` 例�
 
 ### MCP（Model Context Protocol）
 
-- 内置 MCP server（JSON-RPC 2.0），支持 Tools、Resources、Prompts
-- 可插拔传输：stdio 或 HTTP（SSE 在 `/mcp`，POST 在 `/mcp/message`）
+- 基于官方 Go SDK（`github.com/modelcontextprotocol/go-sdk`），不再有手写协议实现或旧 SSE 端点
+- 支持 Tools、Resources、Prompts，工具提示（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）会转发给客户端
+- 传输：stdio 与 Streamable HTTP（`sicky serve --transport http`）；HTTP 由 bearer token 和/或 loopback + Host/Origin 规则守卫
+- JWT 认证（`--jwt-secret` / `--jwt-public-key-file`）+ 工具级 `requiredScopes`；校验后的 principal 可供工具处理器读取，HTTP guard 对每个请求校验 token
+- `sicky mcp` 暴露只读框架工具（`sicky_version`、`sicky_info`、`sicky_doctor`、`sicky_config_validate`），`.mcp.json.example` 给出 stdio 客户端配置
+- 工具调用有 `sicky_mcp_tool_calls_total{tool,result}` 与 `sicky_mcp_tool_duration_seconds{tool}` 指标；详见 [`docs/mcp.md`](docs/mcp.md)
 
 ### CLI
 
-`sicky serve/mcp/run/doctor/info/config/proto/new/generate/version/help` 共 11 个命令，全部注册并有实现，详见 [CLI](#cli) 章节。
+`sicky serve/mcp/run/doctor/info/config/migrate/proto/new/generate/version/help` 共 12 个命令，全部注册并有实现，详见 [CLI](#cli) 章节。
 
 ---
 
@@ -184,8 +192,8 @@ func main() {
         AppName: "myapp",
         Version: "1.0.0",
     }); err != nil {
-        if errors.Is(err, sicky.ErrVersionShown) {
-            return // --version：版本已打印，直接退出
+        if errors.Is(err, sicky.ErrVersionShown) || errors.Is(err, sicky.ErrHelpShown) {
+            return // --version / --help：正常退出
         }
         log.Fatalf("init failed: %v", err)
     }
@@ -236,7 +244,7 @@ go run main.go
 │        + FlagSwitch bool 扩展 flags                            │
 │        → Viper 加载（本地 /etc、/etc/<app>、$HOME/.<app>、.    │
 │          或远端 consul://）+ SICKY_ 环境变量 + Must* 检查       │
-│        → 返回 error（绝不 os.Exit；-V 返回 ErrVersionShown）     │
+│        → 返回 error（ContinueOnError；-V 返回 ErrVersionShown，-h 返回 ErrHelpShown）│
 │  Run(): validateConfig(钳制非法值并 Warn)                      │
 │        → beforeStart → Infra(10) → Tracer(4) → Registry(3)     │
 │          (InitPool → Watch → pool purge ticker)                │
@@ -249,7 +257,7 @@ go run main.go
 └──────────────────────────────────────────────────────────────┘
 │                  service.Service                              │
 │  ┌──────────┐  ┌─────────────┐  ┌─────┐                       │
-│  │ Standard │  │ Interactive │  │ MCP │ (+ protocol)          │
+│  │ Standard │  │ Interactive │  │ MCP │ (official SDK)        │
 │  └──────────┘  └─────────────┘  └─────┘                       │
 ├──────────────────────────────────────────────────────────────┤
 │   server.Server  ←→  broker.Broker  ←→  client.Client        │
@@ -299,7 +307,8 @@ Go-Sicky 用 [Viper](https://github.com/spf13/viper) 读配置，支持本地文
 
 - `--config/-C`（注意是大写 C）：配置名，默认 `config`
 - `--config-type`：配置格式，默认 `json`（无短 flag）
-- `--version/-V`：打印 `AppName Version (Branch) Build Commit BuildTime` 并返回 `ErrVersionShown`（调用方自行 exit 0）
+- `--version/-V`：打印 `AppName Version (Branch) Build Commit BuildTime` 并返回 `ErrVersionShown`；`-h/--help` 返回 `ErrHelpShown`（调用方自行决定退出码）
+- 解析使用 `ContinueOnError`：未知 flag 返回 error，不再由库直接退出进程
 - `Init(opts, switches...)` 还可注册额外的 bool 型 `FlagSwitch`；`Init` 调两次返回 `ErrAlreadyInitialized`
 - ⚠️ 别用小写 `-c`，代码里不存在
 
@@ -355,6 +364,9 @@ flags、以及显式绑定的 38 个敏感键（`manager.auth_token`、`tracer.d
     "advertise_address": "",
     "expose_config": false,
     "auth_token": "",
+    "protect_metrics": false,
+    "enable_pprof": false,
+    "health_cache_ttl": 0,
     "tls_cert_pem": "",
     "tls_key_pem": "",
     "read_timeout": 10,
@@ -368,7 +380,9 @@ flags、以及显式绑定的 38 个敏感键（`manager.auth_token`、`tracer.d
     "version_path": "/version",
     "info_path": "/info",
     "config_path": "/config",
-    "service_pool_path": "/services"
+    "service_pool_path": "/services",
+    "enable_openapi": false,
+    "openapi_path": "/openapi.json"
   },
 
   "infra": {
@@ -416,7 +430,7 @@ flags、以及显式绑定的 38 个敏感键（`manager.auth_token`、`tracer.d
     "pool_purge_interval": 60,
     "consul": { "endpoint": "http://localhost:8500" },
     "redis":  { "addr": "localhost:6379", "password": "", "db": 0 },
-    "local":  { "registry_file_path": "/tmp/sicky/registry", "cleanup_on_start": false }
+    "local":  { "registry_file_path": "/tmp/sicky/registry", "cleanup_on_start": false, "stale_after": "0s" }
   },
 
   "broker": {
@@ -446,7 +460,7 @@ flags、以及显式绑定的 38 个敏感键（`manager.auth_token`、`tracer.d
   `service_name/version` 为空回退到 `AppName/Version`；`uptrace` 必须配 `dsn`（`sample_rate` 会被忽略）；
   标准 OTLP 三件套中 `type: grpc|http` 缺 `endpoint` 时直接返回 `ErrTracerNoEndpoint` 并中止启动
   （`none`/`stdout` 不需要 endpoint，不会触发该错误）。
-- `registry.local`：路径必须绝对路径，相对路径 fail-fast；`cleanup_on_start` 只清 `<uuid>.json`。
+- `registry.local`：路径必须绝对路径，相对路径 fail-fast；`cleanup_on_start` 只清 `<uuid>.json`；`stale_after` 为 0 表示永不过期。
 - 时间单位注意：http/fiber 用 `time.Duration`（viper 里写 `"10s"`），tcp/udp/manager 用 int 秒——历史原因未统一，改了会 break 现有配置，故保持现状。
 
 ---
@@ -507,6 +521,10 @@ srv.App().Post("/users", createUser)
 >
 > ⚠️ 别用废弃的 `server/http.CORSMiddleware`（现在是 deny-all 别名，挂了等于全拒）。
 > 要用 `NewCORSMiddleware` + 显式白名单。
+>
+> 安全响应头是可选配置：在两套 HTTP 栈的 server 配置里设置 `security_headers` 才会添加
+> `X-Content-Type-Options`、`X-Frame-Options`、CSP、Referrer-Policy、Permissions-Policy
+> 和仅 TLS 的 HSTS；不配置则完全保持原有响应头。详见 [`docs/security.md`](docs/security.md)。
 
 ### 静态文件与上传（HTTP + Fiber）
 
@@ -538,7 +556,7 @@ srv.App().Post("/users", createUser)
 - 点文件与越界符号链接一律 404；本地目录的每次访问都经过 `os.Root`。
 - 上传是显式开启（配置里出现 `upload` 块）。落盘名 `<uuidv7>.<ext>`，扩展名白名单 + 嗅探 MIME 双重校验，临时文件 + rename 原子提交。**没有内置鉴权**，生产环境必须放在鉴权中间件/网关之后。
 - `max_total_bytes` 默认取有效的 `body_limit`；显式配置得更大时 `Start()` 直接报错并点名字段。
-- `serve_prefix` 默认为空：上传文件默认私有，显式配置后才追加只读挂载。
+- `serve_prefix` 默认为空：上传文件默认私有，显式配置后才追加只读挂载。公开挂载必须配置扩展名或 MIME 白名单（否则 `Start()` 失败），或显式设置 `allow_unsafe_serve`；上传文件按不可信内容处理，非栅格图片使用 `Content-Disposition: attachment` 并附加 CSP sandbox。
 - Go API：`NewStatic(cfg)`、`NewUpload(cfg, bodyLimit)` 返回对应栈的 `Handler`；`Config.Static` / `Config.Upload` 只是调用它们。
 
 完整参考：[`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md)。
@@ -557,6 +575,11 @@ srv := srvGrpc.New(&server.Options{Name: "grpc"}, &srvGrpc.Config{
 
 // 注册你的 protobuf 服务
 pb.RegisterUserServiceServer(srv.App(), &userServer{})
+
+// 中间件：Config.UnaryInterceptors 作为初始链；Use/UseStream 可在 Start
+// 前后追加，均运行在 recovery/tracing/access 之后。
+srv.Use(authUnary)
+srv.UseStream(authStream)
 ```
 
 ### gRPC Client（TLS + 服务发现）
@@ -618,6 +641,22 @@ srv.Handle(&MyHandler{})
 
 TCP accept 失败和 UDP 读失败走 capped 指数退避 + jitter，不会打爆 CPU，也不会一个瞬时错误就杀掉整个循环；
 `On*` 回调都有 panic 隔离；`Send` 串行化 + 写 deadline。
+
+### TCP/UDP Client（原始 socket）
+
+`client/tcp` 与 `client/udp` 只负责拨号和关闭，连接交给你。框架不做帧、编解码、心跳或重连，这些都属于应用层。
+
+```go
+clt := cltTCP.New(&client.Options{Name: "tcp"}, &cltTCP.Config{Addr: "127.0.0.1:9981"})
+if err := clt.Connect(); err != nil { /* ... */ }
+defer clt.Disconnect()
+
+conn := clt.Conn() // *net.TCPConn，未连接时为 nil
+if conn == nil { /* 未连接 */ }
+// 自行设置 deadline 并读写原始 socket。
+```
+
+`Disconnect` 后 `Conn()` 返回 nil。请通过 `Disconnect` 关闭，而不是直接关原始 socket，以保持客户端状态一致。
 
 ### WebSocket Server
 
@@ -817,6 +856,7 @@ sicky.AfterStop(func(ctx context.Context) error {
 })
 
 // SIGHUP 热加载（进程继续服务；失败只记日志）
+// 框架先重读 log_level 与可热更的 manager 设置，再执行回调
 sicky.OnReload(func(ctx context.Context) error {
     logger.Info("Reloading on SIGHUP")
     return nil
@@ -848,16 +888,17 @@ fail := utils.FailT[any](utils.CodeNotFound, "").
 
 ## CLI
 
-11 个命令全部注册并有实现（`cli/sicky.go:51 Run()` 分发）：`serve|s`、`mcp`、`run|r`、
-`doctor`、`info|i`、`config|c`（`validate|init|show`）、`proto|p`、`new|n`、`generate|g`、
-`version|v`、`help`（无参默认进 `serve`；`-` 开头透传给 `serve`；未知命令 exit 1）。
+12 个命令全部注册并有实现（`cli/sicky.go:51 Run()` 分发）：`serve|s`、`mcp`、`run|r`、
+`doctor`、`info|i`、`config|c`（`validate|init|show|hash-password`）、`migrate`、`proto|p`、
+`new|n`、`generate|g`、`version|v`、`help`（无参默认进 `serve`；`-` 开头透传给 `serve`；未知命令 exit 1）。
 
-- `serve` — 运行 MCP server（`--transport stdio|http`；`--listen`、`--token`、`--allowed-hosts`、`--name`、`--version`）
+- `serve` — 运行 MCP server（`--transport stdio|http`，`http` 即 Streamable HTTP；`--listen`、`--token`、`--allowed-hosts`、`--name`、`--version`）
 - `mcp` — `serve` 的同义命令（同一实现，仅 usage 名不同）
 - `run` — 构建并运行当前项目（`--watch` 监听文件变更自动重启）
-- `doctor` — 环境/配置体检
-- `info` — 打印应用与运行时信息
-- `config` — 配置工具（`validate|init|show`）
+- `doctor` — 环境/配置体检（`--json`）
+- `info` — 打印应用与运行时信息（`--json`）
+- `config` — 配置工具（`validate [--json]|init|show|hash-password`）
+- `migrate` — 数据库迁移（`up|down|status [--json]|create <name> [--go]`；Go 迁移由生成的 `cmd/migrate` 执行）
 - `proto` — protobuf 辅助（`build|new`）
 - `new` — 项目脚手架
 - `generate` — 代码生成
@@ -867,7 +908,7 @@ fail := utils.FailT[any](utils.CodeNotFound, "").
 # 脚手架：标准微服务（项目名是必填位置参数）
 sicky new myapp --type standard --module github.com/myorg/myapp
 # 可选：--output/-o <dir>（默认 "."）、--no-grpc、--fiber/--fiber=false、--http、
-#       --model <name[,name...]>（把 bun model 接线进新项目；要求 --type standard + HTTP）
+#       --model <name[,name...]> [--dialect mysql]（把 bun model 接线进新项目；要求 --type standard + HTTP）
 
 # 脚手架：MCP server
 sicky new my-mcp --type mcp --module github.com/myorg/my-mcp
@@ -878,12 +919,23 @@ sicky generate tool Search
 sicky generate resource Article
 sicky generate prompt Greet
 sicky generate doc
-# model：生成 bun model 并接线（--output <dir>、--force 覆盖已有文件、--no-wire 只写文件不改 config/main）
+# model：生成 bun model 并接线（--output <dir>、--force 覆盖已有文件、--no-wire 只写文件不改 config/main、--dialect <postgres|mysql|sqlite|mssql|dameng>）
 sicky generate model order
 
-# 以 MCP server 运行（--name/--version 也可用）
+# 以 MCP server 运行（stdio 或 Streamable HTTP）
 sicky serve --transport stdio --name my-mcp
-sicky serve --transport http --listen :3000
+# 没有 --token 时 HTTP transport 只接受 loopback 客户端
+sicky serve --transport http --listen 127.0.0.1:3000
+# 远程客户端需要 bearer token（TLS 建议由反向代理终结）
+sicky serve --transport http --listen 0.0.0.0:3000 --token "$SICKY_MCP_TOKEN"
+
+# 数据库迁移（读取项目配置里的 sicky.infra.bun）
+sicky migrate up
+sicky migrate status
+sicky migrate create add_users
+sicky migrate create --go add_owner   # 生成 migrations/<stamp>_add_owner.go
+# Go 迁移由项目自身执行（CLI 无法导入项目包）：
+go run ./cmd/migrate up
 
 # 版本 / 帮助
 sicky version
@@ -893,9 +945,9 @@ sicky help        # 另有：sicky serve -h、sicky new -h
 `new` 缺省进交互式提问（standard/mcp/interactive + gRPC/Fiber/net/http/Proto 追问）。
 `new --type standard --http` 才会生成 app/auth/HTTP 分层（`handler/auth.http.go`、`service/auth.go`、`app/`）；只选 Fiber 时没有这一层，`--no-auth` 会去掉 auth 示例。
 
-`generate` 共 16 个 schematic，全部经 `generateRun` 分发（`cli/generate.go:60-98`）：
+`generate` 共 15 个 schematic，全部经 `generateRun` 分发：
 `handler`（`--type fiber|http`）、`model`（见上）、`tool`、`resource`、`prompt`、`doc`、
-`server`、`client`、`service`、`broker`、`job`、`middleware`、`proto`、`config`、`docker`、`k8s`。
+`server`、`client`、`service`、`broker`、`job`、`middleware`、`proto`、`config`、`docker`。
 
 ---
 
@@ -903,22 +955,26 @@ sicky help        # 另有：sicky serve -h、sicky new -h
 
 | 包 | 说明 |
 |---|---|
-| `sicky` | 编排器 —— `Init()`（返回 error；`ErrVersionShown`/`ErrAlreadyInitialized` 哨兵）、`Run()`（返回 join 后的 error，优雅关机）、`Viper()`、`ConfigUnmarshal()`、生命周期 hook（`Before/AfterStart/Stop`，HUP 触发 `OnReload`）、`FlagSwitch`、Manager |
+| `sicky` | 编排器 —— `Init()`（返回 error；`ErrVersionShown`/`ErrHelpShown`/`ErrAlreadyInitialized` 哨兵）、`Run()`（返回 join 后的 error，优雅关机）、`Viper()`、`ConfigUnmarshal()`、生命周期 hook（`Before/AfterStart/Stop`，HUP 触发 `OnReload`）、`FlagSwitch`、Manager |
 | `server` | Server 接口 + Fiber、gRPC、net/http（bunrouter）、TCP、UDP、WebSocket 实现（有 `Set/Get/Default`） |
 | `server/fileserve` | 两个 HTTP 实现共用的静态挂载与上传策略 |
 | `broker` | Broker 接口 + NATS、JetStream、NSQ 实现 |
-| `client` | Client 接口 + gRPC、HTTP、TCP、UDP、WebSocket 实现（gRPC 支持 TLS 1.2+ mTLS fail-fast 和基于注册池的服务发现；发现模式有 NotifyChan watcher + 30s resync，`Disconnect` 停） |
-| `service` | Service 接口 + Standard（后台）、Interactive（CLI）、MCP（+ `mcp/protocol`） |
+| `client` | Client 接口 + gRPC、HTTP、TCP、UDP 实现（gRPC 支持 TLS 1.2+ mTLS fail-fast 和基于注册池的服务发现；发现模式有 NotifyChan watcher + 30s resync，`Disconnect` 停） |
+| `service` | Service 接口 + Standard（后台）、Interactive（CLI）、MCP（官方 `modelcontextprotocol/go-sdk` server） |
 | `registry` | Registry 接口 + Consul、Redis、Local（文件 JSON）—— `mdns` 已废弃（注释保留）；`pool.go` 有 `NotifyChan()`（`InitPool` 前为 nil，`PurgePool` 后保持稳定）供 gRPC client 这类实时订阅者用 |
 | `tracer` | Tracer 接口 + OTLP/gRPC、OTLP/HTTP、Stdout、Uptrace（Fiber 侧用 `server/fiber` 内建 tracer 中间件）；TCP/UDP/WebSocket 无 tracing（无标准载体，by design） |
 | `infra` | 12 个文件（10 个驱动 + `instances.go` 多实例辅助 + `infra.go` 共享 `mu` 与 `Get*`/`Clear*`；Redis、Bun、Ristretto、Badger、Elasticsearch、Clickhouse、MongoDB、MQTT、NATS、S3）—— 扁平 `infra/*.go`，无接口、无 `interface.go` |
 | `job` | Job 接口 + Cron（gocron）、Ticker 实现 |
 | `runner` | Runner 接口 + Static goroutine 池 |
 | `logger` | 结构化日志（slog 底）+ gRPC 适配器（`logger/fiber.go` 已在 v3 迁移中删除，Fiber 侧走 `server/fiber` 内建链路） |
-| `metrics` | Prometheus 8 族（server/client/broker/job/runner/registry/infra/manager）40+ 个指标（23 counter + 9 histogram + 8 gauge）+ 3 个 collector（`build_info`、`go_collector`、`process_collector`）；client 指标只在真实 RPC 入口计数（gRPC `Invoke`/`NewStream` 的 `sicky_client_stream_open_total`、HTTP `Do`），`Call()` 是占位实现（返回 `client.ErrClientNotImplemented`，不打指标） |
+| `migrate` | Bun 迁移执行器（SQL：`sicky migrate`；Go 迁移：生成的 `cmd/migrate` + `migrate.WithMigrations`） |
+| `resilience` | 本地限流、熔断、重试、bulkhead 基础组件 + HTTP/Fiber/gRPC 适配层与 `sicky_resilience_*` 指标 |
+| `openapi` | 代码优先的 OpenAPI 3.1 注册表、反射 schema 与请求校验；`enable_openapi` 开启后由 Manager 提供 |
+| `auth/jwt` | JWT 签发/校验 + HTTP、Fiber、gRPC 中间件 |
+| `metrics` | Prometheus 指标族（server/client/broker/job/runner/registry/infra/manager/resilience）40+ 个指标 + 3 个 collector（`build_info`、`go_collector`、`process_collector`）；client 指标只在真实 RPC 入口计数（gRPC `Invoke`/`NewStream` 的 `sicky_client_stream_open_total`、HTTP `Do`），`Call()` 是占位实现（返回 `client.ErrClientNotImplemented`，不打指标） |
 | `utils` | `metadata`、`net`（IP 解析/`Net2fd`/`Advertise`）、`http` envelope（含 `Pagination`）、`debug`、`misc`、`backoff`（`NewBackoff` capped 指数+jitter + `NewLogSampler` 限频）、`errors`（错误码注册表 + `CodedError` + 泛型 `EnvelopeT[T]`）、`dsn`/`redact`（`RedactDSN`）、`wait`、`duration`、`closedconn` |
 | `internal` | 内部请求 `Context`（ID、AppName、Version、Branch、Metadata、StartTime、broker/registry/tracer/logger 载体） |
-| `cli` | CLI 分发 —— 11 个命令全部注册并有实现：`serve/mcp/run/doctor/info/config/proto/new/generate/version/help`（`cli/sicky.go:51 Run()`） |
+| `cli` | CLI 分发 —— 12 个命令全部注册并有实现：`serve/mcp/run/doctor/info/config/migrate/proto/new/generate/version/help`（`cli/sicky.go:51 Run()`） |
 | `cmd` | 二进制入口（`cmd/sicky/main.go`，仅 `os.Exit(cli.Run())`） |
 
 ---
@@ -964,6 +1020,7 @@ pre-commit hook 执行的就是 `make verify`，所以提交不可能绕过它�
 - **gRPC 拦截器**：tracing + logging 合并在**单个** `ChainUnaryInterceptor(tracing, logging)` /
   `WithChainUnaryInterceptor` 里（grpc ≥ v1.83.2 下重复调 Chain 是 append 不是覆盖，但单次调用版本-proof）；
   streaming 必须配 `ChainStreamInterceptor` / `WithChainStreamInterceptor`（tracing + logging + counters）。
+  应用中间件也可用 `Use`/`UseStream` 在运行期追加（Start 前后都安全；原子链位于内置链之后）。
   `server/grpc/metadata.go` 的 `NewMetadataInterceptor` 是故意留的 no-op 占位，不用接线。
 
 ---

@@ -205,6 +205,13 @@ func (h *StaticHandler) serveFile(
 		w.Header().Set("Cache-Control", cfg.CacheControl)
 	}
 
+	if cfg.Untrusted {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		if !fileserve.InlineSafe(name) {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
+	}
+
 	body, ok := f.(io.ReadSeeker)
 	if !ok {
 		// embed.FS files are not seekers; ServeContent needs one, so the

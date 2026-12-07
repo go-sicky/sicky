@@ -8,6 +8,7 @@ const (
 	CodeInvalidRequest       = 40000001
 	CodeInvalidCertificate   = 40100001
 	CodeInvalidAuthorization = 40100002
+	CodeTooManyRequests      = 42900001
 	CodeGeneralError         = 99999999
 )
 
@@ -19,6 +20,7 @@ const (
 	MsgInvalidRequest       = "invalid request"
 	MsgInvalidCertificate   = "invalid certificate"
 	MsgInvalidAuthorization = "invalid authorization header"
+	MsgTooManyRequests      = "too many requests"
 	MsgGeneralError         = "general error"
 )
 {{if .WithAuth}}

@@ -49,7 +49,7 @@ func generateRun(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "sicky generate: missing schematic name")
 		fmt.Fprintln(os.Stderr, "Usage: sicky generate <schematic> [name] [flags]")
-		fmt.Fprintln(os.Stderr, "Schematics: handler, model, tool, resource, prompt, doc, server, client, service, broker, job, middleware, proto, config, docker, k8s")
+		fmt.Fprintln(os.Stderr, "Schematics: handler, model, tool, resource, prompt, doc, server, client, service, broker, job, middleware, proto, config, docker")
 
 		return 1
 	}
@@ -88,11 +88,9 @@ func generateRun(args []string) int {
 		return generateConfigFile(schematicArgs)
 	case "docker":
 		return generateDockerFiles(schematicArgs)
-	case "k8s":
-		return generateK8sFiles(schematicArgs)
 	default:
 		fmt.Fprintf(os.Stderr, "sicky generate: unknown schematic %q\n", schematic)
-		fmt.Fprintln(os.Stderr, "Schematics: handler, model, tool, resource, prompt, doc, server, client, service, broker, job, middleware, proto, config, docker, k8s")
+		fmt.Fprintln(os.Stderr, "Schematics: handler, model, tool, resource, prompt, doc, server, client, service, broker, job, middleware, proto, config, docker")
 
 		return 1
 	}
@@ -121,6 +119,13 @@ type generateContext struct {
 	// Table is the PostgreSQL table a generated model owns. Only the entity
 	// templates read it; every other schematic leaves it empty.
 	Table string
+	// Dialect selects the SQL the entity migration templates render:
+	// postgres, mysql, sqlite, mssql or dameng. Empty renders postgres, the
+	// scaffold's default driver.
+	Dialect string
+	// dialectTemplateData supplies the dialect-specific model tags and
+	// identifier quoting. Only the entity templates read it.
+	dialectTemplateData
 	// WithAuth gates the validateSession middleware in a generated resource
 	// handler. It mirrors the project's own handler/http.go.
 	WithAuth bool

@@ -1,12 +1,12 @@
 {
 {{if or .WithGRPC .WithFiber .WithHTTP}}    "server": {
 {{if .WithGRPC}}        "grpc": {
-            "address": ":44945",
+            "address": "127.0.0.1:44945",
             "connection_timeout": "300s",
-            "disable_reflection": false
+            "enable_reflection": false
         }{{if or .WithFiber .WithHTTP}},{{end}}
 {{end}}{{if .WithFiber}}        "fiber": {
-            "address": ":3000",
+            "address": "127.0.0.1:3000",
             "body_limit": 4194304,
             "read_timeout": "10s",
             "write_timeout": "10s",
@@ -22,7 +22,7 @@
             }
         }{{if .WithHTTP}},{{end}}
 {{end}}{{if .WithHTTP}}        "http": {
-            "address": ":9980",
+            "address": "127.0.0.1:9980",
             "body_limit": 4194304,
             "read_timeout": "10s",
             "read_header_timeout": "10s",
@@ -42,6 +42,9 @@
 {{end}}    "app": {
         "admin_username": "",
         "admin_password": "",
+        "admin_password_hash": "",
+        "session_secret": "",
+        "session_ttl": "24h",
         "general_token": ""
     },
     "sicky": {

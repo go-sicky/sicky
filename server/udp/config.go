@@ -33,8 +33,9 @@ package udp
 const (
 	// DefaultNetwork is a udp constant.
 	DefaultNetwork = "udp"
-	// DefaultAddress is a udp constant.
-	DefaultAddress = ":9980"
+	// DefaultAddress is a udp constant. It must differ from server/http's
+	// :9980: enabling both default servers used to collide on the same port.
+	DefaultAddress = ":9982"
 	// DefaultBufferSize is a udp constant.
 	DefaultBufferSize = 4096
 	// DefaultMaxIdleDuration is a udp constant.
@@ -80,6 +81,10 @@ type Config struct {
 	// ShutdownTimeout bounds the Stop drain in seconds. A blocking
 	// handler must never wedge shutdown forever.
 	ShutdownTimeout int `json:"shutdown_timeout" mapstructure:"shutdown_timeout" yaml:"shutdown_timeout"`
+	// RequireProductionGuards is opt-in. When true, NewWithError refuses a
+	// configuration without max_sessions and max_packets_per_second instead
+	// of only warning. The default false preserves historical behavior.
+	RequireProductionGuards bool `json:"require_production_guards" mapstructure:"require_production_guards" yaml:"require_production_guards"`
 }
 
 // DefaultConfig returns the default configuration.

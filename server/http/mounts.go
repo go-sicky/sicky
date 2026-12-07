@@ -123,6 +123,7 @@ func (srv *HTTPServer) registerConfiguredMounts() error {
 		Prefix:       cfg.Upload.ServePrefix,
 		Dir:          cfg.Upload.Dir,
 		CacheControl: cfg.Upload.ServeCacheControl,
+		Untrusted:    true,
 	})
 	if err != nil {
 		return fmt.Errorf("upload serve mount %q: %w", cfg.Upload.ServePrefix, err)

@@ -3,7 +3,11 @@ package handler
 import (
 	"net/http"
 
+	"{{.Module}}/handler/request"
+	"{{.Module}}/handler/response"
 	"github.com/uptrace/bunrouter"
+
+	"github.com/go-sicky/sicky/openapi"
 )
 
 // HTTP{{.ExportedName}} serves the {{.Name}} resource.
@@ -35,6 +39,67 @@ func (h *HTTP{{.ExportedName}}) Register(router *bunrouter.Router) {
 	g.GET("/:id", h.get)
 	g.PUT("/:id", h.update)
 	g.DELETE("/:id", h.delete)
+
+	h.registerOpenAPI()
+}
+
+// registerOpenAPI publishes the {{.Name}} routes in the manager's OpenAPI
+// document. Duplicate registrations are ignored because Register is called
+// again when a handler is mounted twice.
+func (h *HTTP{{.ExportedName}}) registerOpenAPI() {
+	_ = openapi.Register(openapi.Operation{
+		Method:      http.MethodGet,
+		Path:        "/{{.Name}}/list",
+		OperationID: "list{{.ExportedName}}",
+		Summary:     "List {{.Name}} records",
+		Tags:        []string{"{{.Name}}"},
+		Responses: map[string]openapi.Response{
+			"200": openapi.JSONResponse("ok", []response.Http{{.ExportedName}}{}),
+		},
+	})
+	_ = openapi.Register(openapi.Operation{
+		Method:      http.MethodPost,
+		Path:        "/{{.Name}}/",
+		OperationID: "create{{.ExportedName}}",
+		Summary:     "Create a {{.Name}}",
+		Tags:        []string{"{{.Name}}"},
+		RequestType: request.Http{{.ExportedName}}PostCreate{},
+		Responses: map[string]openapi.Response{
+			"201": openapi.JSONResponse("created", response.Http{{.ExportedName}}{}),
+		},
+	})
+	_ = openapi.Register(openapi.Operation{
+		Method:      http.MethodGet,
+		Path:        "/{{.Name}}/:id",
+		OperationID: "get{{.ExportedName}}",
+		Summary:     "Get one {{.Name}}",
+		Tags:        []string{"{{.Name}}"},
+		Responses: map[string]openapi.Response{
+			"200": openapi.JSONResponse("ok", response.Http{{.ExportedName}}{}),
+			"404": {Description: "not found"},
+		},
+	})
+	_ = openapi.Register(openapi.Operation{
+		Method:      http.MethodPut,
+		Path:        "/{{.Name}}/:id",
+		OperationID: "update{{.ExportedName}}",
+		Summary:     "Update a {{.Name}}",
+		Tags:        []string{"{{.Name}}"},
+		RequestType: request.Http{{.ExportedName}}PutUpdate{},
+		Responses: map[string]openapi.Response{
+			"200": openapi.JSONResponse("ok", response.Http{{.ExportedName}}{}),
+		},
+	})
+	_ = openapi.Register(openapi.Operation{
+		Method:      http.MethodDelete,
+		Path:        "/{{.Name}}/:id",
+		OperationID: "delete{{.ExportedName}}",
+		Summary:     "Delete a {{.Name}}",
+		Tags:        []string{"{{.Name}}"},
+		Responses: map[string]openapi.Response{
+			"204": {Description: "deleted"},
+		},
+	})
 }
 
 /* ===== [HTTP handlers] ===== */

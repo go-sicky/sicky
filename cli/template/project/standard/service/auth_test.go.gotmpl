@@ -1,0 +1,43 @@
+package service
+
+import (
+	"errors"
+	"testing"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"{{.Module}}/app"
+)
+
+func TestAuthenticatePasswordHash(t *testing.T) {
+	old := app.Config
+	app.Config = &app.ConfigDef{AdminUsername: "admin"}
+
+	t.Cleanup(func() { app.Config = old })
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+
+	app.Config.AdminPasswordHash = string(hash)
+
+	if err := (&Auth{}).Authenticate("admin", "secret"); err != nil {
+		t.Fatalf("valid password rejected: %v", err)
+	}
+
+	if err := (&Auth{}).Authenticate("admin", "wrong"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("wrong password = %v, want ErrInvalidCredentials", err)
+	}
+}
+
+func TestAuthenticateFailsClosed(t *testing.T) {
+	old := app.Config
+	app.Config = &app.ConfigDef{}
+
+	t.Cleanup(func() { app.Config = old })
+
+	if err := (&Auth{}).Authenticate("admin", "secret"); !errors.Is(err, ErrAuthNotConfigured) {
+		t.Fatalf("unconfigured auth = %v, want ErrAuthNotConfigured", err)
+	}
+}

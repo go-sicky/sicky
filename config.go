@@ -71,6 +71,8 @@ const (
 	DefaultConfigPath = "/config"
 	// DefaultServicePoolPath is a sicky constant.
 	DefaultServicePoolPath = "/services"
+	// DefaultOpenAPIPath is a sicky constant.
+	DefaultOpenAPIPath = "/openapi.json"
 	// DefaultShutdownTimeout is a sicky constant.
 	DefaultShutdownTimeout = 5 // seconds
 
@@ -111,8 +113,18 @@ type ManagerConfig struct {
 	// AuthToken guards debug/topology endpoints (/config, /services)
 	// with `Authorization: Bearer <token>`. Empty means no token auth, in
 	// which case /config and /services only accept loopback clients.
-	// /metrics stays public for Prometheus scraping.
+	// /metrics stays public unless ProtectMetrics is set.
 	AuthToken string `json:"auth_token" mapstructure:"auth_token" yaml:"auth_token"`
+	// ProtectMetrics applies the same Bearer-or-loopback guard to
+	// /metrics. Default false keeps Prometheus scraping unauthenticated;
+	// enable it when the manager is reachable from an untrusted network.
+	ProtectMetrics bool `json:"protect_metrics" mapstructure:"protect_metrics" yaml:"protect_metrics"`
+	// EnablePprof exposes /debug/pprof/ through the manager. It is off by
+	// default and uses the same Bearer-or-loopback guard as /config.
+	EnablePprof bool `json:"enable_pprof" mapstructure:"enable_pprof" yaml:"enable_pprof"`
+	// HealthCacheTTL caches /health and /ready component results for this
+	// many seconds. Zero keeps the historical fresh-probe behavior.
+	HealthCacheTTL int `json:"health_cache_ttl" mapstructure:"health_cache_ttl" yaml:"health_cache_ttl"`
 	// AllowedHosts lists extra Host header values accepted without a
 	// token (host or host:port). Loopback names and the listen address
 	// are always accepted; a reverse proxy sitting in front of the
@@ -138,6 +150,11 @@ type ManagerConfig struct {
 	SwaggerPath     string `json:"swagger_path"      mapstructure:"swagger_path"      yaml:"swagger_path"`
 	ConfigPath      string `json:"config_path"       mapstructure:"config_path"       yaml:"config_path"`
 	ServicePoolPath string `json:"service_pool_path" mapstructure:"service_pool_path" yaml:"service_pool_path"`
+	// EnableOpenAPI serves the code-first OpenAPI document registered
+	// through the openapi package. It is off by default; there is no
+	// Swagger UI, only the document.
+	EnableOpenAPI bool   `json:"enable_openapi" mapstructure:"enable_openapi" yaml:"enable_openapi"`
+	OpenAPIPath   string `json:"openapi_path"   mapstructure:"openapi_path"   yaml:"openapi_path"`
 }
 
 // DefaultManagerConfig is part of the public API.
@@ -157,6 +174,7 @@ func DefaultManagerConfig() *ManagerConfig {
 		SwaggerPath:     DefaultSwaggerPath,
 		ConfigPath:      DefaultConfigPath,
 		ServicePoolPath: DefaultServicePoolPath,
+		OpenAPIPath:     DefaultOpenAPIPath,
 		// ExposeConfig stays false by default: /config dumps secrets.
 		ReadTimeout:     DefaultManagerReadTimeout,
 		WriteTimeout:    DefaultManagerWriteTimeout,
@@ -223,8 +241,16 @@ func (c *ManagerConfig) Ensure() *ManagerConfig {
 		c.ServicePoolPath = DefaultServicePoolPath
 	}
 
+	if c.OpenAPIPath == "" {
+		c.OpenAPIPath = DefaultOpenAPIPath
+	}
+
 	if c.ShutdownTimeout == 0 {
 		c.ShutdownTimeout = DefaultShutdownTimeout
+	}
+
+	if c.HealthCacheTTL < 0 {
+		c.HealthCacheTTL = 0
 	}
 
 	if c.ReadTimeout == 0 {
@@ -282,6 +308,7 @@ func (c *ManagerConfig) validatePaths() (err error) {
 		{"info_path", c.InfoPath},
 		{"config_path", c.ConfigPath},
 		{"service_pool_path", c.ServicePoolPath},
+		{"openapi_path", c.OpenAPIPath},
 	}
 
 	for _, p := range paths {
