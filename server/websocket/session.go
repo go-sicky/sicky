@@ -59,14 +59,12 @@ type Session struct {
 // NewSession creates a new Session.
 func NewSession(conn *websocket.Conn) *Session {
 	return &Session{
-		SessionBase: server.SessionBase{
-			ID:         uuid.New(),
-			LastActive: time.Now(),
-			Meta:       utils.NewMetadata(),
-			Type:       server.SessionWebsocket,
-			Valid:      true,
-		},
-		conn: conn,
+		ID:         uuid.New(),
+		LastActive: time.Now(),
+		Meta:       utils.NewMetadata(),
+		Type:       server.SessionWebsocket,
+		Valid:      true,
+		conn:       conn,
 	}
 }
 

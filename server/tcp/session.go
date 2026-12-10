@@ -67,13 +67,11 @@ func NewSession(conn net.Conn) *Session {
 // deadline. A non-positive timeout disables the deadline.
 func NewSessionWithTimeout(conn net.Conn, writeTimeout time.Duration) *Session {
 	return &Session{
-		SessionBase: server.SessionBase{
-			ID:         uuid.New(),
-			LastActive: time.Now(),
-			Meta:       utils.NewMetadata(),
-			Type:       server.SessionTCP,
-			Valid:      true,
-		},
+		ID:           uuid.New(),
+		LastActive:   time.Now(),
+		Meta:         utils.NewMetadata(),
+		Type:         server.SessionTCP,
+		Valid:        true,
 		conn:         conn,
 		writeTimeout: writeTimeout,
 	}

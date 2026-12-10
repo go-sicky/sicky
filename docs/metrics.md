@@ -43,7 +43,7 @@ size and result are counted once per request, not once per multipart part.
 See [`static-files-and-uploads.md`](static-files-and-uploads.md) for the
 endpoint, limits and security model.
 
-## Client (5 protocols)
+## Client (4 protocols)
 
 | Metric | Labels |
 |---|---|

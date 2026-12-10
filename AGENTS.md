@@ -168,7 +168,7 @@ Project-specific formatting rules beyond `gofmt`/`gofumpt`. Unless a rule says o
   `_test.go` files are exempt. Fragment templates that are inserted into another file (`cli/template/entity/request.decls.go.gotmpl`, `cli/template/entity/response.decls.go.gotmpl`) are exempt — the host file owns the footer. Non-Go templates (JSON, Markdown, Makefile/Dockerfile, license text) are exempt. Generated `.go` files already receive this footer through `cli/header.go` `injectFileFooter`, which skips a file that already carries `vim600:`; keep that check idempotent.
 
 ### 3.9 Static Files & Uploads
-Reference: [`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md); implementation plan and decision log: [`docs/superpowers/plans/2026-12-04-static-upload.md`](docs/superpowers/plans/2026-12-04-static-upload.md).
+Reference: [`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md).
 - `server/fileserve` is the stack-neutral policy layer shared by `server/http` and `server/fiber`: `StaticConfig`/`Mount` (path cleaning, dotfile and symlink policy, index/SPA/browse decisions, ETag, shared listing HTML) and `UploadConfig`/`Uploader` (limits, extension + sniffed-MIME allow lists, UUIDv7 naming, date sharding, temp-file + rename).
 - Configuration: `server.http.static[]` / `server.fiber.static[]` and `.upload` (same schema). Presence of the `upload` block enables the endpoint; an absent block leaves it off. `max_total_bytes` defaults to the effective `body_limit`, and an explicit larger value fails `Start()` via `ErrUploadExceedsBodyLimit` — do not silently raise a global DoS limit.
 - Registration: config-driven mounts register once on the **first `Start()`**, after user handlers and before the listener exists (`sync.Once`; the router/app survive `Stop`, so a second registration would duplicate the route). A configuration error fails `Start()` instead of leaving a bound port. `NewStatic`/`NewUpload` remain the Go API and implement each stack's `Handler`.
@@ -199,14 +199,14 @@ Reference: [`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md
 - `/utils`: Helper functions — networking (IP resolution, `Net2fd` at `utils/net.go`), HTTP response envelopes + `BunAutoFormatWithStatus`/`AutoBind` (`utils/http.go`), `ListFilter` (`utils/misc.go`), error codes (`utils/errors.go`), DSN redaction (`utils/dsn.go`, `utils/redact.go`), backoff + log sampling (`utils/backoff.go`), bounded waits (`utils/wait.go`), duration normalization (`utils/duration.go`), closed-conn detection (`utils/closedconn.go`), metadata (`utils/metadata.go`), debugging (`utils/debug.go`), with tests (`utils/*_test.go`).
 
 ## 5. Technology Stack
-- **Go Version**: 1.26.10 (`go.mod`); scaffolded projects pin `go 1.27.0`
+- **Go Version**: 1.27.0 (`go.mod`); scaffolded projects pin `go 1.27.0`
 - **Main Dependencies**:
-  - `github.com/gofiber/fiber/v3 v3.7.0`: Web framework (Fiber + WebSocket servers) + `gofiber/contrib/v3/websocket v1.3.1` + `gofiber/contrib/v3/swaggo v1.0.19`. Fiber v3 notes: `fiber.Ctx` is an interface (handlers take `c fiber.Ctx`, never `*fiber.Ctx`); request-scoped values use generic `fiber.Locals[T]`; listener knobs (`ListenerNetwork`, `DisableStartupMessage`) live in `ListenConfig` passed to `app.Listener`; `ETag` is an `etag` middleware (not an App flag); `TrustProxy` defaults on via `trust_proxy *bool`, but sicky narrows what fiber trusts to loopback plus the operator-named `trust_proxy_proxies` (link-local and private ranges are never trusted: a pod-network peer could forge `X-Forwarded-*`); `UserContext/SetUserContext` are gone (`Context/SetContext`, Ctx itself is a `context.Context`).
-  - `google.golang.org/grpc v1.85.0`: RPC framework (gRPC server + client) + `protobuf v1.36.12`.
+  - `github.com/gofiber/fiber/v3 v3.7.0`: Web framework (Fiber + WebSocket servers) + `gofiber/contrib/v3/websocket v1.3.2` + `gofiber/contrib/v3/swaggo v1.0.20`. Fiber v3 notes: `fiber.Ctx` is an interface (handlers take `c fiber.Ctx`, never `*fiber.Ctx`); request-scoped values use generic `fiber.Locals[T]`; listener knobs (`ListenerNetwork`, `DisableStartupMessage`) live in `ListenConfig` passed to `app.Listener`; `ETag` is an `etag` middleware (not an App flag); `TrustProxy` defaults on via `trust_proxy *bool`, but sicky narrows what fiber trusts to loopback plus the operator-named `trust_proxy_proxies` (link-local and private ranges are never trusted: a pod-network peer could forge `X-Forwarded-*`); `UserContext/SetUserContext` are gone (`Context/SetContext`, Ctx itself is a `context.Context`).
+  - `google.golang.org/grpc v1.85.1`: RPC framework (gRPC server + client) + `protobuf v1.36.12`.
   - `github.com/spf13/viper v1.21.0` + `viper/remote v1.21.0`: Configuration management (local files + remote providers via `_ "viper/remote"` in `sicky.go`).
-  - `go.opentelemetry.io/otel v1.47.0`: OpenTelemetry tracing (SDK `v1.47.0`, exporters `otlptrace/grpc|http`, `stdouttrace`, B3 propagator `contrib/propagators/b3`).
+  - `go.opentelemetry.io/otel v1.48.0`: OpenTelemetry tracing (SDK `v1.48.0`, exporters `otlptrace/grpc|http`, `stdouttrace`, B3 propagator `contrib/propagators/b3`).
   - `github.com/prometheus/client_golang v1.25.0`: Prometheus metrics.
-  - `github.com/uptrace/bun v1.3.0` + dialects `pgdialect/mysqldialect/sqlitedialect/mssqldialect/oracledialect` + `pgdriver` + `bundebug` + `bunrouter v1.0.23`: SQL ORM (PostgreSQL, MySQL, SQLite, MSSQL, DaMeng via `oracledialect` fallback in `infra/bun.go:470`).
+  - `github.com/uptrace/bun v1.3.0` + dialects `pgdialect/mysqldialect/sqlitedialect/mssqldialect/oracledialect` + `pgdriver` + `bundebug` + `bunrouter v1.0.23`: SQL ORM (PostgreSQL, MySQL, SQLite, MSSQL, DaMeng via `oracledialect` fallback in `infra/bun.go`).
   - DB drivers (blank imports in `infra/bun.go:42-45`): `go-sql-driver/mysql v1.10.1`, `denisenkom/go-mssqldb v0.12.3`, `ncruces/go-sqlite3 v0.35.6`, plus `godoes/gorm-dameng v0.7.2`.
   - `github.com/redis/go-redis/v9 v9.24.1`: Redis client (infra + registry).
   - `github.com/nats-io/nats.go v1.56.0`: NATS Core + JetStream.
@@ -215,14 +215,14 @@ Reference: [`docs/static-files-and-uploads.md`](docs/static-files-and-uploads.md
   - `github.com/dgraph-io/ristretto/v2 v2.4.2`: High-performance in-memory cache.
   - `github.com/dgraph-io/badger/v4 v4.9.6`: Embedded key-value store.
   - `github.com/uptrace/go-clickhouse v0.3.1`: Clickhouse client.
-  - `github.com/elastic/go-elasticsearch/v9 v9.5.3`: Elasticsearch client.
+  - `github.com/elastic/go-elasticsearch/v9 v9.6.0`: Elasticsearch client.
   - `github.com/eclipse/paho.mqtt.golang v1.5.2`: MQTT client.
-  - `github.com/aws/aws-sdk-go-v2/config v1.33.25` + `service/s3 v1.117.1`: AWS S3 client.
+  - `github.com/aws/aws-sdk-go-v2/config v1.33.29` + `service/s3 v1.118.0`: AWS S3 client.
   - `github.com/go-co-op/gocron/v2 v2.23.2` + `robfig/cron/v3`: Cron scheduler.
   - `github.com/google/uuid v1.6.0`: UUID generation.
   - `github.com/vmihailenco/msgpack/v5 v5.4.1`: MessagePack serialization.
   - `github.com/uptrace/uptrace-go v1.47.0`: Uptrace tracer.
-  - Other notable: `spf13/pflag v1.0.10`, `spf13/cast`, `fsnotify`, `color`, `clickhouse` etc. (see `go.mod:25-75`).
+  - Other notable: `spf13/pflag v1.0.10`, `spf13/cast`, `fsnotify`, `color`, `clickhouse` etc. (see `go.mod`).
 
 ## 6. AI Agent Instructions
 When working on this codebase:
@@ -607,7 +607,7 @@ Tests (`server/http/cors_headers_test.go`, `server/fiber/cors_preflight_test.go`
 - `cli new`: a project name like `2fa`/`9-lives` passed validation, then `exportName` turned it into `2Fa`, `go/format` failed **after** main.go/config.go/README/LICENSE were written, and the next non-forced run refused the half-built tree. The derived identifier is validated up front, and a failed scaffold removes the directory it created (never one it did not).
 
 **Docs**
-- README/CN: `-c` → `-C`; Go 1.26.10 (scaffolds pin 1.27.0); `sicky new` layering requires `--http`; Ristretto sample compiles; the "Core Configuration" JSON block is labelled as comment-annotated (viper's JSON parser rejects `//`) and as presence-means-enabled.
+- README/CN: `-c` → `-C`; Go 1.26.10 at the time (scaffolds pin 1.27.0; the module itself now requires 1.27.0, see §5); `sicky new` layering requires `--http`; Ristretto sample compiles; the "Core Configuration" JSON block is labelled as comment-annotated (viper's JSON parser rejects `//`) and as presence-means-enabled.
 - `docs/metrics.md`: the dead `{method="noop"}` claim, the missing label-cardinality collectors, the 6-probed/10-configured health distinction.
 - `docs/deadcode-report.md`: stale ranges for the live consul `HybridHandler`, the deleted legacy comments, and the removed manager health switch.
 - AGENTS §5 pins and CLI help (`model` schematic, loopback `--listen` default) brought in line with the code.
@@ -747,5 +747,14 @@ Supersedes the "E2" plan: there is no opt-in switch, because the SDK is the only
 - `utils.ListFilter.Order []Order` is the typed sort path; generated models allow only `name`, `created_at`, `updated_at` and return an error for anything else. `OrderExprs` remains as a deprecated raw-SQL compatibility path, consulted only when `Order` is empty.
 - Remaining P1-F: project-level AI skills only (deferred; `llms.txt`, `AGENTS.md` and the human `docs/` index are in place).
 
+### Documentation synchronization (2026-12-10, no code change)
+
+- `README.md` and `README-cn.md` were rebuilt to one shared outline (why, features, install, quick start, architecture/lifecycle, configuration, API examples, CLI, package reference, operations, limitations, development) and now carry the same facts in both languages.
+- Corrected: minimum Go version `1.27.0` (was `1.26.10`, and the CN badge said `1.26.9`); NATS Core is at-most-once, not at-least-once; `infra.GetNATS()` (the `GetNats` alias is deprecated); `client/grpc.ErrClientDisconnected` rather than a top-level client sentinel; per-backend `ErrWatchStopped` rather than a top-level registry sentinel; `migrate` package vs SQL-only CLI distinction; Manager pprof/OpenAPI are optional endpoints on top of the 8 built-ins.
+- Documented for the first time in the READMEs: the `net/http` `Handler` registration pattern (there is no public router accessor), the `client/http` dial override (`DoWithTransport`), `allowed_hosts`, `trust_remote_sampled`, `security_headers`, the full static/upload field set, the complete server config block, JWT/resilience/OpenAPI/migrations usage, and the full `sicky new`/`sicky generate` flag sets.
+- Removed volatile `file:line` citations from both READMEs (they had already rotted: `sicky.go:507`, `sicky.go:254-261`, `manager.go:262-269`); the documents now cite symbols.
+- `docs/metrics.md`: client protocol count corrected to 4 (the WebSocket client was removed). `docs/deadcode-report.md`: `file:line` ranges replaced with symbol references and the deleted `service/mcp/protocol` package removed from the sentinel list. Dependency pins in §5 refreshed to match `go.mod`.
+- Removed the deprecated `superpowers` plans/specs (`docs/superpowers/`) and every reference to them; `.superpowers/` and `docs/superpowers/` are now git-ignored so tooling cannot reintroduce them.
+
 ---
-*Last updated: 2026-12-07 — MCP is SDK-only with JWT + per-tool scopes (hand-written protocol removed, tool annotations + `sicky_mcp_*` metrics + Streamable HTTP guard); WebSocket client removed; P1-F Go migrations + dialects; P1-B resilience adapters; scaffold loopback and raw TCP/UDP sockets. Prior entry: P1-G gRPC Use/UseStream; deployment-manifest generator and external-broker roadmap entries removed.*
+*Last updated: 2026-12-10 — README/README-cn rebuilt and synchronized (Go 1.27.0, complete configuration/API/CLI coverage, no stale line references); docs/metrics.md and docs/deadcode-report.md corrected; superpowers plans/specs removed; §5 dependency pins refreshed. Prior entry: MCP is SDK-only with JWT + per-tool scopes (hand-written protocol removed, tool annotations + `sicky_mcp_*` metrics + Streamable HTTP guard); WebSocket client removed; P1-F Go migrations + dialects; P1-B resilience adapters; scaffold loopback and raw TCP/UDP sockets.*

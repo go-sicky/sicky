@@ -157,7 +157,7 @@ func (b *blockingBroker) Subscribe(string, Handler) error {
 
 func newBlockingBroker() *blockingBroker {
 	return &blockingBroker{
-		fakeBroker: fakeBroker{id: uuid.New()},
+		id:         uuid.New(),
 		pubIn:      make(chan struct{}),
 		pubRelease: make(chan struct{}),
 		subIn:      make(chan struct{}),

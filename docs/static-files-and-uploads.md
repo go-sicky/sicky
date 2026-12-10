@@ -2,9 +2,7 @@
 
 Both HTTP stacks share one implementation under `server/fileserve`, so the
 configuration schema, the security defaults and the observable semantics are
-identical. This is the current reference; the implementation plan and its
-decision log live in
-[`docs/superpowers/plans/2026-12-04-static-upload.md`](superpowers/plans/2026-12-04-static-upload.md).
+identical. This is the current reference.
 
 - **Static mounts** serve a local directory (or any `fs.FS`) read-only.
 - **Upload** is an opt-in multipart endpoint that stores files below a local

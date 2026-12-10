@@ -13,4 +13,7 @@ coverage.out
 # AI Agents
 .opencode/
 .agents/
+# Removed: superpowers plans/specs are no longer kept in this repository.
+.superpowers/
+docs/superpowers/
 

@@ -52,6 +52,7 @@ Named instances use `instances`, `default_instance` and `no_default`; see
 | `enable_pprof` | false | Guarded `/debug/pprof/` |
 | `enable_openapi` | false | Serve the OpenAPI document |
 | `openapi_path` | `/openapi.json` | Document path |
+| `enable_swagger` / `swagger_path` | false / `/swagger.json` | Reserved: fields exist but the Manager does not serve Swagger |
 | `health_cache_ttl` | 0 | Cache `/health` + `/ready` for N seconds |
 | `allowed_hosts` | empty | Extra Host values accepted without a token |
 | `read_timeout` / `write_timeout` / `idle_timeout` | 10/10/60 | Seconds |
