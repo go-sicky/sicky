@@ -39,7 +39,6 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/valyala/fasthttp"
 
 	"github.com/go-sicky/sicky/metrics"
@@ -52,15 +51,27 @@ const (
 	methodNotAllowed = "405 method not allowed"
 )
 
-// StaticHandler serves one configured directory through fiber's static
-// middleware.
+// fileRequestKey carries the resolved mount path from handle to the
+// fasthttp file server for the duration of one request.
+type fileRequestKey struct{}
+
+// invalidFilePath is what PathRewrite returns when the per-request path is
+// missing. It names a file no mount can contain, so a bug cannot serve one.
+const invalidFilePath = "/__sicky_static_invalid__"
+
+// StaticHandler serves one configured directory.
 //
-// The mount itself is middleware - that is how fiber serves files - but it
-// is wrapped in a Handler so the server controls registration order and
-// runs it after every business route.
+// The mount is middleware - that is how fiber serves files - but it is
+// wrapped in a Handler so the server controls registration order and runs
+// it after every business route. The path policy (traversal, dotfiles,
+// symlinks, index, browse, SPA) is fileserve's, and this handler passes the
+// file server an already-resolved file path: fiber's own static middleware
+// appends a trailing slash for non-strict routing, which fasthttp 1.82
+// treats as a directory-only request and answers 404 for every file.
 type StaticHandler struct {
 	mount *fileserve.Mount
 	name  string
+	files fasthttp.RequestHandler
 }
 
 // NewStatic validates cfg and opens its root.
@@ -70,10 +81,40 @@ func NewStatic(cfg *fileserve.StaticConfig) (*StaticHandler, error) {
 		return nil, err
 	}
 
-	return &StaticHandler{
+	h := &StaticHandler{
 		mount: mount,
 		name:  "static:" + mount.Prefix(),
-	}, nil
+	}
+	h.files = h.newFileHandler()
+
+	return h, nil
+}
+
+// newFileHandler builds the fasthttp file server used for a resolved file.
+// It never sees a directory or a request path: handle resolves the mount
+// path, so index, redirect and SPA behavior stay in this package and the
+// fileserve policy is the only path validation.
+func (h *StaticHandler) newFileHandler() fasthttp.RequestHandler {
+	cfg := h.mount.Config()
+
+	files := &fasthttp.FS{
+		Root:               "",
+		FS:                 h.mount.FS(),
+		AllowEmptyRoot:     true,
+		AcceptByteRange:    cfg.ByteRange == nil || *cfg.ByteRange,
+		SkipCache:          true,
+		KeepHeadersOnError: true,
+		PathRewrite: func(ctx *fasthttp.RequestCtx) []byte {
+			rel, ok := ctx.UserValue(fileRequestKey{}).([]byte)
+			if !ok {
+				return []byte(invalidFilePath)
+			}
+
+			return rel
+		},
+	}
+
+	return files.NewRequestHandler()
 }
 
 // Name returns the handler name.
@@ -86,26 +127,9 @@ func (h *StaticHandler) Type() string {
 	return serverName
 }
 
-// Register mounts the read-only middleware.
+// Register mounts the handler.
 func (h *StaticHandler) Register(app *fiber.App) {
-	cfg := h.mount.Config()
-
-	// Browse is handled by the guard so dotfiles are filtered and the
-	// listing is byte-identical to server/http; fiber's built-in listing
-	// has no such filter.
-	app.Use(cfg.Prefix, h.guard, static.New("", static.Config{
-		FS:         h.mount.FS(),
-		IndexNames: cfg.Index,
-		Browse:     false,
-		ByteRange:  cfg.ByteRange != nil && *cfg.ByteRange,
-		// A negative cache duration disables fasthttp's file-handler cache:
-		// it keeps stale handles (and a clean-cache goroutine) and the
-		// guard already stats every request, so a changed file is visible
-		// immediately.
-		CacheDuration:   -1,
-		ModifyResponse:  h.modifyResponse,
-		NotFoundHandler: h.notFound,
-	}))
+	app.Use(h.mount.Prefix(), h.handle)
 }
 
 // Close releases the mount root. A server-owned mount is kept for the life
@@ -119,13 +143,10 @@ func (h *StaticHandler) Dir() string {
 	return h.mount.Dir()
 }
 
-// guard rejects methods and paths before the static middleware opens
-// anything, and covers the cases fiber's static handler cannot express:
-// a 405 instead of a fall-through, dotfile denial, a 301 directory
-// redirect, the shared browse listing, and If-None-Match for the ETag this
-// package adds (fasthttp's file server only emits one when explicitly
-// enabled, and fiber does not expose that switch).
-func (h *StaticHandler) guard(c fiber.Ctx) error {
+// handle resolves the mount path and serves a file, the shared listing, the
+// SPA fallback or a 404. Every path decision is fileserve's; the file
+// server only opens the file this handler names.
+func (h *StaticHandler) handle(c fiber.Ctx) error {
 	cfg := h.mount.Config()
 
 	c.Set(fiber.HeaderXContentTypeOptions, "nosniff")
@@ -141,8 +162,7 @@ func (h *StaticHandler) guard(c fiber.Ctx) error {
 
 	info, err := h.mount.Stat(rel)
 	if err != nil {
-		// Let the static middleware produce its 404/SPA answer.
-		return c.Next()
+		return h.notFound(c)
 	}
 
 	if info.IsDir() {
@@ -164,26 +184,78 @@ func (h *StaticHandler) guard(c fiber.Ctx) error {
 			return h.notFound(c)
 		}
 
-		info = indexInfo
+		rel, info = indexRel, indexInfo
 	}
 
-	if info.Mode().IsRegular() {
-		tag := fileserve.ETag(info)
-		c.Set(fiber.HeaderETag, tag)
+	if !info.Mode().IsRegular() {
+		return h.notFound(c)
+	}
 
-		if fileserve.ETagMatches(c.Get(fiber.HeaderIfNoneMatch), tag) {
-			if cfg.CacheControl != "" {
-				c.Set(fiber.HeaderCacheControl, cfg.CacheControl)
-			}
+	return h.serveFile(c, rel, info)
+}
 
-			c.Set(fiber.HeaderLastModified, info.ModTime().UTC().Format(http.TimeFormat))
-			c.Status(fiber.StatusNotModified)
+// serveFile stamps the response headers and lets fasthttp's file server
+// stream the file, including If-Modified-Since and byte ranges.
+func (h *StaticHandler) serveFile(c fiber.Ctx, rel string, info fs.FileInfo) error {
+	cfg := h.mount.Config()
 
-			return nil
+	tag := fileserve.ETag(info)
+	c.Set(fiber.HeaderETag, tag)
+
+	if cfg.CacheControl != "" {
+		c.Set(fiber.HeaderCacheControl, cfg.CacheControl)
+	}
+
+	if cfg.Untrusted {
+		c.Set(fiber.HeaderContentSecurityPolicy, "sandbox")
+		if !fileserve.InlineSafe(path.Base(rel)) {
+			c.Set(fiber.HeaderContentDisposition, "attachment")
 		}
 	}
 
-	return c.Next()
+	if h.notModified(c, info, tag) {
+		c.Set(fiber.HeaderLastModified, info.ModTime().UTC().Format(http.TimeFormat))
+
+		c.Status(fiber.StatusNotModified)
+
+		return nil
+	}
+
+	// The conditional headers were evaluated above; removing them keeps the
+	// file server from applying If-Modified-Since a second time (fasthttp
+	// ignores If-None-Match unless it generated the ETag itself).
+	c.Request().Header.Del(fiber.HeaderIfNoneMatch)
+	c.Request().Header.Del(fiber.HeaderIfModifiedSince)
+
+	ctx := c.RequestCtx()
+	ctx.SetUserValue(fileRequestKey{}, []byte(rel))
+
+	h.files(ctx)
+
+	ctx.RemoveUserValue(fileRequestKey{})
+
+	return nil
+}
+
+// notModified mirrors http.ServeContent's precondition rules: If-None-Match
+// takes precedence, weak comparison is used for the ETag, and the
+// If-Modified-Since comparison truncates the file time to whole seconds.
+func (h *StaticHandler) notModified(c fiber.Ctx, info fs.FileInfo, tag string) bool {
+	if inm := c.Get(fiber.HeaderIfNoneMatch); inm != "" {
+		return fileserve.ETagMatches(inm, tag)
+	}
+
+	ims := c.Get(fiber.HeaderIfModifiedSince)
+	if ims == "" {
+		return false
+	}
+
+	t, err := http.ParseTime(ims)
+	if err != nil {
+		return false
+	}
+
+	return !info.ModTime().Truncate(time.Second).After(t)
 }
 
 // indexFile returns the first configured index that exists in rel.
@@ -225,33 +297,13 @@ func (h *StaticHandler) plainNotFound(c fiber.Ctx) error {
 	return c.Status(fiber.StatusNotFound).SendString(notFoundBody)
 }
 
-// modifyResponse stamps the configured cache policy on a served file.
-// fiber's MaxAge option can only express "public, max-age=N"; this keeps
-// the full Cache-Control string the configuration allows.
-func (h *StaticHandler) modifyResponse(c fiber.Ctx) error {
-	cfg := h.mount.Config()
-	if value := cfg.CacheControl; value != "" {
-		c.Set(fiber.HeaderCacheControl, value)
-	}
-
-	if cfg.Untrusted {
-		c.Set(fiber.HeaderContentSecurityPolicy, "sandbox")
-		if !fileserve.InlineSafe(c.Path()) {
-			c.Set(fiber.HeaderContentDisposition, "attachment")
-		}
-	}
-
-	return nil
-}
-
 // notFound serves the SPA index for a browser navigation and a plain 404
 // otherwise. fiber's default 404 body would be the only stack-specific
 // difference in the parity table.
 func (h *StaticHandler) notFound(c fiber.Ctx) error {
 	cfg := h.mount.Config()
 
-	// The guard may have stamped an ETag for a file that vanished before
-	// the static middleware opened it; a 404 must not advertise it.
+	// A 404 must never advertise a validator for a file it did not serve.
 	c.Response().Header.Del(fiber.HeaderETag)
 
 	if cfg.SPA &&

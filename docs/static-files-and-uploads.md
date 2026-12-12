@@ -59,7 +59,7 @@ Both `server/http` and `server/fiber` accept the same blocks:
 | --- | --- | --- |
 | `prefix` | required | `/` or a path starting with `/`; no trailing slash, no `:`, `*`, `?`, `#`, no `..` segments. Normalized by `Ensure()`. |
 | `dir` | required | Relative paths resolve against the process working directory; the absolute path is logged at startup. Mutually exclusive with the Go-only `FS` field. |
-| `index` | `["index.html"]` | An empty list also falls back to the default; fiber's `IndexNames` cannot express "disable". |
+| `index` | `["index.html"]` | An empty list also falls back to the default; index serving cannot be disabled. |
 | `browse` | `false` | Escaped HTML listing shared by both stacks; dotfile entries are filtered. |
 | `spa` | `false` | Fallback to the mount's index only for extension-less paths whose `Accept` contains `text/html`. Missing assets stay 404. |
 | `dotfiles` | `false` | Any path segment starting with `.` is a 404 when false. |
@@ -220,7 +220,7 @@ on a segment boundary). See [`metrics.md`](metrics.md).
 ## Known stack differences
 
 - HTTP answers 405 through bunrouter's method-not-allowed handler (no custom
-  body or headers); fiber answers it in the mount guard with plain text.
+  body or headers); fiber answers it in the mount handler with plain text.
 - fasthttp normalizes `..` before routing, so such a request reaches the app's
   404 instead of the mount; HTTP reaches the mount and is rejected there. Both
   answer 404 and neither can select a file.

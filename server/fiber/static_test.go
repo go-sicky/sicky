@@ -124,6 +124,81 @@ func TestFiberStaticFileSemantics(t *testing.T) {
 	}
 }
 
+// TestFiberStaticConditionalPrecedence pins the If-None-Match /
+// If-Modified-Since rules http.ServeContent implements, now that the fiber
+// stack evaluates them itself instead of delegating to fiber's static
+// middleware.
+func TestFiberStaticConditionalPrecedence(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newStaticApp(t, &fileserve.StaticConfig{
+		Prefix:       "/assets",
+		Dir:          root,
+		CacheControl: "public, max-age=60",
+	})
+
+	first := doRequest(t, app, http.MethodGet, "/assets/a.txt", nil)
+	if first.status != http.StatusOK {
+		t.Fatalf("status = %d", first.status)
+	}
+
+	modified := first.header.Get("Last-Modified")
+	if modified == "" {
+		t.Fatal("missing Last-Modified")
+	}
+
+	resp := doRequest(t, app, http.MethodGet, "/assets/a.txt", map[string]string{
+		"If-Modified-Since": modified,
+	})
+	if resp.status != http.StatusNotModified {
+		t.Fatalf("if-modified-since status = %d", resp.status)
+	}
+
+	if resp.header.Get("ETag") == "" || resp.header.Get("Cache-Control") == "" {
+		t.Fatalf("304 dropped validators: %v", resp.header)
+	}
+
+	// A present If-None-Match overrides If-Modified-Since even when it does
+	// not match, exactly as http.ServeContent does.
+	resp = doRequest(t, app, http.MethodGet, "/assets/a.txt", map[string]string{
+		"If-None-Match":     `W/"stale"`,
+		"If-Modified-Since": modified,
+	})
+	if resp.status != http.StatusOK {
+		t.Fatalf("non-matching if-none-match status = %d", resp.status)
+	}
+}
+
+// TestFiberStaticRangeNotSatisfiable pins that an error answer keeps the
+// cache policy set before the file server runs. fasthttp deliberately drops
+// the entity validators on an error response, so ETag is not asserted here.
+func TestFiberStaticRangeNotSatisfiable(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newStaticApp(t, &fileserve.StaticConfig{
+		Prefix:       "/assets",
+		Dir:          root,
+		CacheControl: "public, max-age=60",
+	})
+
+	resp := doRequest(t, app, http.MethodGet, "/assets/a.txt", map[string]string{
+		"Range": "bytes=99-100",
+	})
+	if resp.status != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("status = %d", resp.status)
+	}
+
+	if got := resp.header.Get("Cache-Control"); got != "public, max-age=60" {
+		t.Fatalf("416 cache-control = %q", got)
+	}
+}
+
 func TestFiberStaticByteRangeDisabled(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello"), 0o600); err != nil {
